@@ -45,7 +45,12 @@ async function sendCostRequest(client, command, attempts = 3) {
 }
 function itemValue(item, name) { return item?.[name]?.S || ""; }
 function canonicalGroupName(name) { return name === "CMA组" ? "PMA" : name; }
-function supportsBilling(item, groupName) { return groupName === "老代付组" || (pmaGroupNames.has(groupName) && item.accountType?.S === "pma"); }
+function supportsBilling(item, groupName) {
+  const parent = itemValue(item, "supportBillingParentPmaId");
+  return groupName === "老代付组" || (pmaGroupNames.has(groupName) && (
+    item.accountType?.S === "pma" || (item.accountType?.S === "cma" && /^\d{12}$/.test(parent) && parent !== item.accountId?.S)
+  ));
+}
 
 function zeroMappingCanPass(item) {
   return item?.status === "mapping_error" && item.aws !== null && Math.abs(Number(item.aws)) <= tolerance && (item.synced === null || item.synced === undefined || Math.abs(Number(item.synced)) <= tolerance);
@@ -81,7 +86,7 @@ async function listPayers() {
 }
 
 function payerFromItem(item, groupName) {
-  const architecture = pmaGroupNames.has(groupName) ? "pma" : "legacy_payer";
+  const architecture = pmaGroupNames.has(groupName) ? item.accountType.S : "legacy_payer";
   const autoSyncOverrides = normalizeAutoSyncOverrides(parseJson(itemValue(item, "supportBillingAutoSyncOverrides"), {}));
   const snapshot = decorateAutoSync({ architecture, autoSyncOverrides }, normalizeMappingStatuses(parseJson(itemValue(item, "supportBillingSnapshot"), null)));
   return {
@@ -91,6 +96,7 @@ function payerFromItem(item, groupName) {
     groupId: item.groupId?.S || "",
     groupName: canonicalGroupName(groupName),
     architecture,
+    parentPmaId: architecture === "cma" ? itemValue(item, "supportBillingParentPmaId") : "",
     autoSyncOverrides,
     lastScanAt: itemValue(item, "supportBillingLastScanAt"),
     lastAutoSyncAt: itemValue(item, "supportBillingLastAutoSyncAt"),
@@ -101,12 +107,12 @@ function payerFromItem(item, groupName) {
     suppressions: new Set(parseJson(itemValue(item, "supportBillingSuppressions"), [])),
     accountCount: snapshot?.accounts?.length || 0,
     pendingCount: (snapshot?.accounts || []).filter((account) => ["create", "update", "period_range_error"].includes(account.current?.status)).length,
-    blockedCount: (snapshot?.accounts || []).filter((account) => ["query_error", "zero_risk", "mapping_error", "duplicate_cli"].includes(account.current?.status)).length,
+    blockedCount: (snapshot?.accounts || []).filter((account) => ["query_error", "data_pending", "zero_risk", "mapping_error", "duplicate_cli"].includes(account.current?.status)).length,
   };
 }
 
 function publicPayer(payer) {
-  return { accountId: payer.accountId, remark: payer.remark, groupName: payer.groupName, architecture: payer.architecture, autoSyncOverrides: payer.autoSyncOverrides, lastScanAt: payer.lastScanAt, lastStatus: payer.lastStatus, lastMessage: payer.lastMessage, accountCount: payer.accountCount, pendingCount: payer.pendingCount, blockedCount: payer.blockedCount };
+  return { accountId: payer.accountId, remark: payer.remark, groupName: payer.groupName, architecture: payer.architecture, parentPmaId: payer.parentPmaId, autoSyncOverrides: payer.autoSyncOverrides, lastScanAt: payer.lastScanAt, lastStatus: payer.lastStatus, lastMessage: payer.lastMessage, accountCount: payer.accountCount, pendingCount: payer.pendingCount, blockedCount: payer.blockedCount };
 }
 
 function normalizeAutoSyncOverrides(value) {
@@ -115,7 +121,7 @@ function normalizeAutoSyncOverrides(value) {
 }
 
 function accountAutoSyncEnabled(payer, accountId) {
-  return Object.hasOwn(payer.autoSyncOverrides || {}, accountId) ? payer.autoSyncOverrides[accountId] : payer.architecture === "pma";
+  return Object.hasOwn(payer.autoSyncOverrides || {}, accountId) ? payer.autoSyncOverrides[accountId] : ["pma", "cma"].includes(payer.architecture);
 }
 
 function decorateAutoSync(payer, snapshot) {
@@ -131,7 +137,7 @@ async function requirePayer(accountId) {
   const groupId = result.Item.groupId?.S || "";
   const group = groupId ? await dynamodb.send(new GetItemCommand({ TableName: groupsTable, Key: { groupId: { S: groupId } }, ConsistentRead: true })) : {};
   const groupName = group.Item?.name?.S || "";
-  if (!targetGroupNames.has(groupName) || !supportsBilling(result.Item, groupName)) fail("只有 PMA账号和老代付账号支持 Support 对账");
+  if (!targetGroupNames.has(groupName) || !supportsBilling(result.Item, groupName)) fail("此账号未接入 Support 对账；二级 CMA 需先关联上级 PMA");
   return payerFromItem(result.Item, groupName);
 }
 
@@ -226,7 +232,7 @@ async function scanHistoricalAction(payer, month, persist = saveHistoricalSnapsh
   if (historyScans.has(key)) return historyScans.get(key);
   const task = Promise.resolve().then(async () => {
     const clients = await clientsFor(payer);
-    const result = payer.architecture === "pma" ? await scanPma(payer, clients, [definition]) : await scanLegacy(payer, clients, [definition]);
+    const result = await collectBilling(payer, clients, [definition]);
     for (const account of result.accounts) {
       account.current = blankPeriod();
       account.previous = blankPeriod();
@@ -244,13 +250,13 @@ async function scanHistoricalAction(payer, month, persist = saveHistoricalSnapsh
   return task;
 }
 
-async function listBillingViews(client, period) {
+async function listBillingViews(client, period, options = {}) {
   const result = []; let nextToken;
   const activeTimeRange = {
     activeAfterInclusive: new Date(`${period.start}T00:00:00.000Z`),
     activeBeforeInclusive: new Date(Date.parse(`${period.end}T00:00:00.000Z`) - 1),
   };
-  do { const page = await client.send(new ListBillingViewsCommand({ activeTimeRange, billingViewTypes: ["BILLING_TRANSFER"], maxResults: 100, nextToken })); result.push(...(page.billingViews || [])); nextToken = page.nextToken; } while (nextToken);
+  do { const page = await client.send(new ListBillingViewsCommand({ activeTimeRange, billingViewTypes: ["BILLING_TRANSFER"], maxResults: 100, ...options, nextToken })); result.push(...(page.billingViews || [])); nextToken = page.nextToken; } while (nextToken);
   return result;
 }
 async function listBillingGroups(client, billingPeriod) {
@@ -263,9 +269,9 @@ async function listCustomLineItems(client, billingPeriod) {
   do { const page = await client.send(new ListCustomLineItemsCommand({ BillingPeriod: billingPeriod, MaxResults: 100, NextToken })); result.push(...(page.CustomLineItems || [])); NextToken = page.NextToken; } while (NextToken);
   return result;
 }
-async function listAssociations(client, billingPeriod) {
+async function listAssociations(client, billingPeriod, groupArn) {
   const result = []; let NextToken;
-  do { const page = await client.send(new ListAccountAssociationsCommand({ BillingPeriod: billingPeriod, MaxResults: 100, NextToken })); result.push(...(page.LinkedAccounts || [])); NextToken = page.NextToken; } while (NextToken);
+  do { const page = await client.send(new ListAccountAssociationsCommand({ BillingPeriod: billingPeriod, ...(groupArn ? { Filters: { Association: groupArn } } : {}), NextToken })); result.push(...(page.LinkedAccounts || [])); NextToken = page.NextToken; } while (NextToken);
   return result;
 }
 async function listOrganizationAccounts(client) {
@@ -275,7 +281,7 @@ async function listOrganizationAccounts(client) {
 }
 
 async function costPeriod(client, period, view = null, includeAccounts = true) {
-  const result = { sourceAccountId: view?.sourceAccountId || null, viewName: view?.name || null, period: period.key, accounts: {}, support: {}, error: null };
+  const result = { sourceAccountId: view?.sourceAccountId || null, viewName: view?.name || null, period: period.key, accounts: {}, support: {}, invalidSupport: new Set(), error: null };
   const viewInput = view ? { BillingViewArn: view.arn } : {};
   try {
     if (includeAccounts) {
@@ -289,7 +295,13 @@ async function costPeriod(client, period, view = null, includeAccounts = true) {
     let NextPageToken;
     do {
       const page = await sendCostRequest(client, new GetCostAndUsageCommand({ TimePeriod: { Start: period.start, End: period.end }, Granularity: "MONTHLY", Metrics: ["UnblendedCost"], Filter: { Dimensions: { Key: "RECORD_TYPE", Values: ["Support"] } }, GroupBy: [{ Type: "DIMENSION", Key: "LINKED_ACCOUNT" }], ...viewInput, NextPageToken }));
-      for (const block of page.ResultsByTime || []) for (const group of block.Groups || []) { const accountId = group.Keys?.[0]; if (!accountId) continue; result.support[accountId] = (result.support[accountId] || 0) + Number(group.Metrics?.UnblendedCost?.Amount || 0); result.accounts[accountId] ||= accountId; }
+      for (const block of page.ResultsByTime || []) for (const group of block.Groups || []) {
+        const accountId = group.Keys?.[0]; if (!accountId) continue;
+        const metric = group.Metrics?.UnblendedCost;
+        if (metric?.Unit !== "USD" || !metric.Amount || !Number.isFinite(Number(metric.Amount))) result.invalidSupport.add(accountId);
+        result.support[accountId] = (result.support[accountId] || 0) + Number(metric?.Amount || 0);
+        result.accounts[accountId] ||= accountId;
+      }
       NextPageToken = page.NextPageToken;
     } while (NextPageToken);
   } catch (error) { result.error = `${error?.name || "Error"}: ${error?.message || error}`; }
@@ -338,7 +350,9 @@ async function conductorData(clients, periods) {
   return { groups, items };
 }
 
-async function scanPma(payer, clients, periods) {
+function parentCostKey(pmaId, cmaId, period) { return `${pmaId}:${cmaId}:${period.start}:${period.end}`; }
+
+async function scanPma(payer, clients, periods, sharedCosts) {
   const viewsByPeriod = Object.fromEntries(await Promise.all(periods.map(async (period) => [period.key, await listBillingViews(clients.billing, period)])));
   const views = [...new Map(Object.values(viewsByPeriod).flat().map((view) => [view.arn, view])).values()];
   const healthyByPeriod = Object.fromEntries(periods.map((period) => [period.key, (viewsByPeriod[period.key] || []).filter((view) => view.healthStatus?.statusCode === "HEALTHY")]));
@@ -347,6 +361,12 @@ async function scanPma(payer, clients, periods) {
   const results = await Promise.all(periods.flatMap((period) => healthyByPeriod[period.key].map((view) => costPeriod(clients.cost, period, view, true))));
   const viewWarnings = [...new Map(results.filter((result) => result.error).map((result) => [`${result.period}:${result.sourceAccountId}`, { period: result.period, sourceAccountId: result.sourceAccountId, viewName: result.viewName, error: result.error }])).values()];
   const usableResults = results.filter((result) => !result.error);
+  if (sharedCosts) for (const period of periods) for (const view of healthyByPeriod[period.key]) {
+    const result = usableResults.find((entry) => entry.period === period.key && entry.sourceAccountId === view.sourceAccountId);
+    if (result && healthyByPeriod[period.key].filter((entry) => entry.sourceAccountId === view.sourceAccountId).length === 1) {
+      sharedCosts.set(parentCostKey(payer.accountId, view.sourceAccountId, period), result);
+    }
+  }
   const accountIds = new Set(usableResults.flatMap((result) => [...Object.keys(result.accounts), ...Object.keys(result.support)]));
   for (const values of Object.values(items)) for (const item of values) if (item.AccountId) accountIds.add(item.AccountId);
   const accounts = [];
@@ -459,13 +479,158 @@ async function scanLegacy(payer, clients, periods) {
   };
 }
 
+function isOriginalPriceName(value) { return ["原价", "yuanjia"].includes(String(value || "").trim().toLowerCase()); }
+function isOwnedGroup(arn, id) { return new RegExp(`^arn:aws:billingconductor::${id}:billinggroup/[A-Za-z0-9]{10,12}$`).test(arn || ""); }
+function isOwnedLineItem(arn, id) { return new RegExp(`^arn:aws:billingconductor::${id}:customlineitem/[A-Za-z0-9]{10}$`).test(arn || ""); }
+function ownedView(view, id) { return view?.arn?.startsWith(`arn:aws:billing::${id}:billingview/`) && view.healthStatus?.statusCode === "HEALTHY"; }
+
+async function loadCmaUpstream(payer) {
+  const parent = await requirePayer(payer.parentPmaId);
+  if (parent.architecture !== "pma" || parent.groupId !== payer.groupId) fail("请重新关联 CMA 的上级 PMA");
+  return { parent, clients: await clientsFor(parent) };
+}
+
+async function customerViewCosts(client, period, viewArn, ids) {
+  const result = new Map();
+  let NextPageToken;
+  do {
+    const page = await sendCostRequest(client, new GetCostAndUsageCommand({
+      BillingViewArn: viewArn,
+      TimePeriod: { Start: period.start, End: period.end },
+      Granularity: "MONTHLY",
+      Filter: { Dimensions: { Key: "LINKED_ACCOUNT", Values: ids } },
+      Metrics: ["UnblendedCost"],
+      GroupBy: [{ Type: "DIMENSION", Key: "LINKED_ACCOUNT" }, { Type: "DIMENSION", Key: "SERVICE" }],
+      NextPageToken,
+    }));
+    for (const block of page.ResultsByTime || []) for (const entry of block.Groups || []) {
+      const [id, service] = entry.Keys || [];
+      const metric = entry.Metrics?.UnblendedCost;
+      if (!ids.includes(id) || !service || !metric?.Amount || metric.Unit !== "USD" || !Number.isFinite(Number(metric.Amount))) {
+        throw new Error("客户账单费用明细不完整或不是 USD");
+      }
+      const value = result.get(id) || { support: false, conductor: 0 };
+      const amount = Number(metric.Amount);
+      if (/support/i.test(service) && cents(Math.abs(amount)) > 0) value.support = true;
+      if (/billing[\s_-]*conductor|custom[\s_-]*line[\s_-]*item|line-item-created/i.test(service)) value.conductor += amount;
+      result.set(id, value);
+    }
+    NextPageToken = page.NextPageToken;
+  } while (NextPageToken);
+  return result;
+}
+
+export async function scanCma(payer, clients, periods, sharedCosts, loadUpstream = loadCmaUpstream) {
+  const accounts = new Map();
+  const viewWarnings = [];
+  const groupStatus = {};
+  let upstreamPromise;
+  const warn = (period, error) => viewWarnings.push({ period: period.key, sourceAccountId: payer.accountId, viewName: payer.remark, error });
+  const holding = (item, state, suggestion) => Object.assign(item, { status: state, suggestion });
+  const ordered = [...periods].sort((a, b) => (a.key === "current" ? -1 : b.key === "current" ? 1 : 0));
+  for (const period of ordered) {
+    const billingPeriod = period.billingPeriod;
+    const groups = (await listBillingGroups(clients.conductor, billingPeriod)).filter((entry) => isOriginalPriceName(entry.Name));
+    if (!groups.length) {
+      groupStatus[period.key] = "未找到「原价」账单组，不执行二级同步";
+      continue;
+    }
+    const group = groups[0];
+    if (groups.length !== 1 || !isOwnedGroup(group.Arn, payer.accountId) || group.BillingGroupType === "TRANSFER_BILLING" || group.Status !== "ACTIVE") {
+      groupStatus[period.key] = "「原价」账单组不唯一、未启用或不属于此 CMA";
+      warn(period, groupStatus[period.key]);
+      continue;
+    }
+    const members = await listAssociations(clients.conductor, billingPeriod, group.Arn);
+    const ids = [...new Set(members.filter((member) => member.BillingGroupArn === group.Arn && /^\d{12}$/.test(member.AccountId) && member.AccountId !== payer.accountId).map((member) => member.AccountId))];
+    groupStatus[period.key] = ids.length ? "" : "「原价」账单组没有成员账号";
+    if (!ids.length) continue;
+    const cli = await listCustomLineItems(clients.conductor, billingPeriod);
+    let upstream;
+    try {
+      upstream = sharedCosts?.get(parentCostKey(payer.parentPmaId, payer.accountId, period));
+      if (!upstream) {
+        const source = await (upstreamPromise ||= loadUpstream(payer));
+        const views = (await listBillingViews(source.clients.billing, period, {
+          ownerAccountId: source.parent.accountId, sourceAccountId: payer.accountId,
+        })).filter((view) => view.sourceAccountId === payer.accountId && ownedView(view, source.parent.accountId));
+        if (views.length !== 1) throw new Error("上级 PMA 没有唯一可用的 CMA 账单转账视图");
+        upstream = await costPeriod(source.clients.cost, period, views[0], true);
+      }
+      if (upstream.error || upstream.sourceAccountId !== payer.accountId) throw new Error(upstream.error || "上级账单来源不符");
+    } catch (error) {
+      warn(period, `无法核对上级 PMA：${error.message || error}`);
+      upstream = null;
+    }
+
+    const check = [];
+    for (const id of ids) {
+      const account = accounts.get(id) || accountShell(id, upstream?.accounts[id] || id, payer);
+      account.cma = group.Name;
+      accounts.set(id, account);
+      const matched = upstream && Object.hasOwn(upstream.accounts, id) && !upstream.invalidSupport?.has(id);
+      const value = Number(upstream?.support[id] ?? 0);
+      const aws = matched && Number.isFinite(value) && value >= 0 ? cents(value) : null;
+      const local = cli.filter((entry) => entry.AccountId === id && entry.BillingGroupArn === group.Arn);
+      const existing = local.filter((entry) => canonicalPeriod(entry, id) === billingPeriod && managedCli(entry, id)
+        && entry.Description === `AWS Business Support+ fee (${billingPeriod})`
+        && isOwnedLineItem(entry.Arn, payer.accountId) && Number.isFinite(cliAmount(entry)) && cliAmount(entry) >= 0
+        && (!entry.CurrencyCode || entry.CurrencyCode === "USD"));
+      const item = periodItem(id, aws, existing, local, billingPeriod, aws === null, false, group.Arn, true);
+      item.billingGroupName = group.Name;
+      account[period.key] = item;
+      if (local.length !== existing.length || existing.length > 1) {
+        holding(item, "duplicate_cli", "已有其他自定义账单项或跨月项，未自动写入");
+      } else if (aws === null) {
+        holding(item, "data_pending", "上级 PMA 暂无可核对的成员账单，未写入");
+      } else if (aws > 0 || item.synced > 0) {
+        check.push({ id, item });
+      }
+    }
+    if (!check.length || period.key === "historical") continue;
+    let visible;
+    try {
+      const views = (await listBillingViews(clients.billing, period, { billingViewTypes: ["BILLING_GROUP"], ownerAccountId: payer.accountId }))
+        .filter((view) => view.name === group.Name && ownedView(view, payer.accountId));
+      if (views.length !== 1) throw new Error("找不到唯一可用的「原价」客户账单视图");
+      visible = await customerViewCosts(clients.cost, period, views[0].arn, check.map(({ id }) => id));
+    } catch (error) {
+      warn(period, `无法核对客户账单：${error.message || error}`);
+    }
+    for (const { id, item } of check) {
+      const customer = visible?.get(id);
+      if (!customer || (item.synced > 0 && cents(customer.conductor) === 0 && !customer.support)) {
+        holding(item, "data_pending", "客户账单数据未更新，暂不写入");
+      } else if (customer.support || Math.abs(cents(customer.conductor) - (item.synced || 0)) > tolerance) {
+        holding(item, "duplicate_cli", "客户账单已有 Support 费用或未识别的自定义费用，未写入");
+      } else {
+        item.customerViewVerified = true;
+      }
+    }
+  }
+  const discoveryKey = ordered[0]?.key;
+  return {
+    accounts: [...accounts.values()],
+    diagnostics: {
+      groupStatus, scannedAccounts: accounts.size, viewWarnings,
+      accountDiscoveryRefreshed: !groupStatus[discoveryKey] || !viewWarnings.some((warning) => warning.period === discoveryKey),
+      discoveryError: groupStatus[discoveryKey] || "",
+    },
+  };
+}
+
+async function collectBilling(payer, clients, periods, sharedCosts) {
+  if (payer.architecture === "cma") return scanCma(payer, clients, periods, sharedCosts);
+  return payer.architecture === "pma" ? scanPma(payer, clients, periods, sharedCosts) : scanLegacy(payer, clients, periods);
+}
+
 function blankPeriod() { return { aws: null, synced: null, status: "query_error", suggestion: "尚未扫描", billingGroupMember: false, billingGroupArn: null, customLineItemArn: null, customLineItemName: null, managedCustomLineItems: [] }; }
-async function scanWithClients(payer, clients, selected = ["current", "previous"], previous = payer.snapshot) {
+async function scanWithClients(payer, clients, selected = ["current", "previous"], previous = payer.snapshot, sharedCosts) {
   const periods = periodDefinitions(selected);
-  const result = payer.architecture === "pma" ? await scanPma(payer, clients, periods) : await scanLegacy(payer, clients, periods);
+  const result = await collectBilling(payer, clients, periods, sharedCosts);
   const old = new Map((previous?.accounts || []).map((account) => [account.id, account]));
   const warnings = result.diagnostics?.viewWarnings || [];
-  const affectedByWarning = (account) => warnings.some((warning) => warning.sourceAccountId && (account?.sourceAccountId === warning.sourceAccountId || String(account?.cma || "").includes(warning.sourceAccountId)));
+  const affectedByWarning = (account) => payer.architecture !== "cma" && warnings.some((warning) => warning.sourceAccountId && (account?.sourceAccountId === warning.sourceAccountId || String(account?.cma || "").includes(warning.sourceAccountId)));
   const pendingPeriod = (item) => ({ ...(item || blankPeriod()), status: "data_pending", suggestion: "AWS 账单数据待更新" });
   for (const account of result.accounts) {
     const prior = old.get(account.id);
@@ -477,7 +642,11 @@ async function scanWithClients(payer, clients, selected = ["current", "previous"
         account[period.key] = priorPeriod && !["query_error", "data_pending"].includes(priorPeriod.status) ? priorPeriod : pendingPeriod(account[period.key]);
       }
     }
-    for (const key of ["current", "previous"]) if (!account[key]) account[key] = prior?.[key] || blankPeriod();
+    for (const key of ["current", "previous"]) if (!account[key]) {
+      const definition = periodDefinitions([key])[0];
+      account[key] = !selected.includes(key) && previous?.months?.[key] === definition.billingPeriod && prior?.[key]
+        ? prior[key] : { ...blankPeriod(), ...(payer.architecture === "cma" && selected.includes(key) ? { status: "native_visible", suggestion: "该账期不在「原价」账单组内" } : {}) };
+    }
     for (const period of periodDefinitions()) {
       const item = account[period.key];
       if (payer.suppressions.has(`${account.id}:${period.billingPeriod}`) && !item.customLineItemArn) { item.status = "manual_deleted"; item.suggestion = "已人工删除，本月不自动重建"; }
@@ -503,7 +672,11 @@ async function saveSnapshot(payer, snapshot, status, message, automatic = false)
   const values = { ":snapshot": { S: serialized }, ":scan": { S: snapshot.lastScanAt }, ":status": { S: status }, ":message": { S: String(message || "").slice(0, 500) }, ":suppressions": { S: JSON.stringify([...payer.suppressions]) } };
   let expression = "SET supportBillingSnapshot=:snapshot, supportBillingLastScanAt=:scan, supportBillingLastStatus=:status, supportBillingLastMessage=:message, supportBillingSuppressions=:suppressions";
   if (automatic) { expression += ", supportBillingLastAutoSyncAt=:automatic"; values[":automatic"] = { S: new Date().toISOString() }; }
-  await dynamodb.send(new UpdateItemCommand({ TableName: accountsTable, Key: { accountId: { S: payer.accountId } }, UpdateExpression: expression, ExpressionAttributeValues: values }));
+  if (payer.architecture === "cma") values[":parent"] = { S: payer.parentPmaId };
+  await dynamodb.send(new UpdateItemCommand({
+    TableName: accountsTable, Key: { accountId: { S: payer.accountId } }, UpdateExpression: expression, ExpressionAttributeValues: values,
+    ConditionExpression: payer.architecture === "cma" ? "attribute_exists(accountId) AND supportBillingParentPmaId = :parent" : "attribute_exists(accountId)",
+  }));
   payer.snapshot = snapshot; payer.lastScanAt = snapshot.lastScanAt;
   return snapshot;
 }
@@ -606,7 +779,7 @@ async function waitForRemovedCarryovers(client, repairs) {
   return unresolved;
 }
 
-async function writeSync(payer, clients, snapshot, periodKey, targets, automatic = false, repaired = 0, repairFailed = 0, persist = saveSnapshot) {
+export async function writeSync(payer, clients, snapshot, periodKey, targets, automatic = false, repaired = 0, repairFailed = 0, persist = saveSnapshot) {
   const period = snapshot.months[periodKey];
   const summary = { created: 0, updated: 0, repaired, deleted: 0, failed: repairFailed, skipped: 0, syncedAmount: 0 };
   for (const account of snapshot.accounts) {
@@ -616,6 +789,20 @@ async function writeSync(payer, clients, snapshot, periodKey, targets, automatic
     const amount = cents(item.aws); const name = `${prefix}${account.id}_${period.replace("-", "")}`; const description = `AWS Business Support+ fee (${period})`;
     const action = item.status;
     try {
+      if (payer.architecture === "cma") {
+        if (!item.customerViewVerified || !isOriginalPriceName(item.billingGroupName) || !isOwnedGroup(item.billingGroupArn, payer.accountId) || !Number.isFinite(amount)) {
+          throw new Error("二级原价账单组或客户可见费用未通过校验");
+        }
+        if (action === "update") {
+          if (!isOwnedLineItem(item.customLineItemArn, payer.accountId)) throw new Error("账单项不属于此 CMA");
+          const versions = await listVersions(clients.conductor, item.customLineItemArn);
+          if (!versions.some((version) => version.AccountId === account.id && version.Name === name && version.Description === description
+            && version.BillingGroupArn === item.billingGroupArn && version.ChargeDetails?.Type === "FEE"
+            && version.StartBillingPeriod === period && version.EndBillingPeriod === monthAfter(period))) {
+            throw new Error("账单项未确认只覆盖本账期，未更新");
+          }
+        }
+      }
       if (item.status === "create") {
         const response = await clients.conductor.send(new CreateCustomLineItemCommand({ ClientToken: `nexus-support-${payer.accountId}-${account.id}-${period.replace("-", "")}`, Name: name, Description: description, BillingGroupArn: item.billingGroupArn, BillingPeriodRange: billingRange(period), ChargeDetails: { Flat: { ChargeValue: amount }, Type: "FEE" }, AccountId: account.id, ComputationRule: "CONSOLIDATED" }));
         item.customLineItemArn = response.Arn; summary.created += 1;
@@ -626,10 +813,10 @@ async function writeSync(payer, clients, snapshot, periodKey, targets, automatic
             Name: name,
             Description: description,
             ChargeDetails: { Flat: { ChargeValue: amount } },
-            ...(periodKey === "previous" ? { BillingPeriodRange: { InclusiveStartBillingPeriod: period } } : {}),
+            ...(payer.architecture === "cma" ? { BillingPeriodRange: billingRange(period) } : periodKey === "previous" ? { BillingPeriodRange: { InclusiveStartBillingPeriod: period } } : {}),
           }));
         } catch (error) {
-          if (!/invalid custom line item billing period range/i.test(String(error?.message || error))) throw error;
+          if (payer.architecture === "cma" || !/invalid custom line item billing period range/i.test(String(error?.message || error))) throw error;
           const staleArn = item.customLineItemArn;
           const versions = await listVersions(clients.conductor, staleArn);
           const valid = versions.some((version) => version.AccountId === account.id && version.Name === name && version.StartBillingPeriod === period);
@@ -660,7 +847,7 @@ async function writeSync(payer, clients, snapshot, periodKey, targets, automatic
     } catch (error) { summary.failed += 1; item.status = "query_error"; item.suggestion = `同步失败：${error?.message || error}`; }
   }
   const warningCount = new Set((snapshot.diagnostics?.viewWarnings || []).map((warning) => warning.sourceAccountId || warning.viewName)).size;
-  const message = `创建 ${summary.created}，更新 ${summary.updated}，修正 ${summary.repaired}，失败 ${summary.failed}${warningCount ? `，${warningCount} 个账单视图数据待更新` : ""}`;
+  const message = snapshot.diagnostics?.groupStatus?.[periodKey] || `创建 ${summary.created}，更新 ${summary.updated}，修正 ${summary.repaired}，失败 ${summary.failed}${warningCount ? `，${warningCount} 个账单视图数据待更新` : ""}`;
   await persist(payer, snapshot, summary.failed || warningCount ? "partial" : "success", message, automatic);
   return { summary, snapshot };
 }
@@ -669,7 +856,7 @@ async function scanAction(payer, persist = saveSnapshot) {
   const clients = await clientsFor(payer);
   const snapshot = await scanWithClients(payer, clients);
   const warningCount = new Set((snapshot.diagnostics?.viewWarnings || []).map((warning) => warning.sourceAccountId || warning.viewName)).size;
-  await persist(payer, snapshot, warningCount ? "partial" : "success", warningCount ? `${warningCount} 个账单视图数据待更新` : `扫描 ${snapshot.accounts.length} 个账号`);
+  await persist(payer, snapshot, warningCount ? "partial" : "success", snapshot.diagnostics?.groupStatus?.current || (warningCount ? `${warningCount} 个账单视图数据待更新` : `扫描 ${snapshot.accounts.length} 个账号`));
   return snapshot;
 }
 
@@ -821,14 +1008,15 @@ async function sendDailySupportSyncNotification(results) {
   if (!response.ok || payload?.errcode !== 0) throw new Error(payload?.errmsg || `企业微信通知失败：HTTP ${response.status}`);
 }
 
-async function syncAction(payer, periodKey, targets, automatic = false, persist = saveSnapshot, notify = true) {
+async function syncAction(payer, periodKey, targets, automatic = false, persist = saveSnapshot, notify = true, sharedCosts) {
   const clients = await clientsFor(payer);
   const previousSnapshot = payer.snapshot;
-  let snapshot = await scanWithClients(payer, clients, automatic ? ["current"] : ["current", "previous"]);
+  const scanPeriods = payer.architecture === "cma" ? [periodKey] : automatic ? ["current"] : ["current", "previous"];
+  let snapshot = await scanWithClients(payer, clients, scanPeriods, payer.snapshot, sharedCosts);
   const writeTargets = automatic ? new Set(snapshot.accounts.filter((account) => accountAutoSyncEnabled(payer, account.id)).map((account) => account.id)) : targets;
   const beforeSync = new Map(snapshot.accounts.filter((account) => !writeTargets || writeTargets.has(account.id)).map((account) => [account.id, { synced: account[periodKey].synced, status: account[periodKey].status }]));
-  const repair = await repairRanges(clients, snapshot, periodKey, writeTargets);
-  if (repair.repaired) snapshot = await scanWithClients(payer, clients, automatic ? ["current"] : ["current", "previous"], snapshot);
+  const repair = payer.architecture === "cma" ? { repaired: 0, failed: 0 } : await repairRanges(clients, snapshot, periodKey, writeTargets);
+  if (repair.repaired) snapshot = await scanWithClients(payer, clients, scanPeriods, snapshot, sharedCosts);
   const result = await writeSync(payer, clients, snapshot, periodKey, writeTargets, automatic, repair.repaired, repair.failed, persist);
   const changes = supportSyncChanges(result.snapshot, periodKey, writeTargets, beforeSync);
   const warnings = supportDataWarnings(payer, result.snapshot);
@@ -843,6 +1031,7 @@ async function syncAction(payer, periodKey, targets, automatic = false, persist 
 }
 
 async function deleteAction(payer, periodKey, targets, persist = saveSnapshot) {
+  if (payer.architecture === "cma") fail("二级 CMA 不支持在此删除账单项");
   const clients = await clientsFor(payer);
   const snapshot = await scanWithClients(payer, clients);
   const period = snapshot.months[periodKey];
@@ -881,9 +1070,11 @@ export function isSupportBillingScheduledEvent(event) { return event?.task === "
 
 export async function runScheduledSupportBilling() {
   const payers = await listPayers(); const results = [];
+  const sharedCosts = new Map();
+  payers.sort((left, right) => Number(left.architecture === "cma") - Number(right.architecture === "cma"));
   for (const payer of payers) {
     try {
-      const value = await syncAction(payer, "current", null, true, saveSnapshot, false);
+      const value = await syncAction(payer, "current", null, true, saveSnapshot, false, sharedCosts);
       results.push({ accountId: payer.accountId, payerName: payer.remark, ...value.summary, changes: value.changes, warnings: value.warnings, scan: value.scan });
     }
     catch (error) { await markFailure(payer, error?.message || "自动对账失败"); results.push({ accountId: payer.accountId, payerName: payer.remark, error: error?.message || "自动对账失败" }); }
@@ -934,7 +1125,8 @@ export async function handleSupportBillingRequest({ method, body, identity }) {
   if (body.action === "set_auto_sync") return setAutoSyncAction(payer, body.targetAccountId, body.enabled);
   const period = requestedPeriod(body.period);
   if (period !== "current" && period !== "previous") {
-    if (body.action === "snapshot") return { payer: publicPayer(payer), snapshot: readHistoricalSnapshot(payer, period) };
+    if (body.action === "snapshot") return { payer: publicPayer(payer), snapshot: readHistoricalSnapshot(payer, period)
+      || (payer.architecture === "cma" ? { lastScanAt: "", months: Object.fromEntries(periodDefinitions().map((item) => [item.key, item.billingPeriod])), historyMonth: period, accounts: [] } : null) };
     if (body.action !== "scan") fail("历史账期仅支持查看，不能同步或删除");
     return { payer: publicPayer(payer), snapshot: await scanHistoricalAction(payer, period) };
   }

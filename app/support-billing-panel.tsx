@@ -9,8 +9,8 @@ type SelectedPeriod = PeriodKey | `${number}-${number}`;
 type Status = 'normal' | 'create' | 'update' | 'native_visible' | 'query_error' | 'data_pending' | 'zero_risk' | 'mapping_error' | 'mapping_ignored' | 'duplicate_cli' | 'period_range_error' | 'manual_deleted';
 type BillingPeriod = { aws: number | null; synced: number | null; status: Status; suggestion: string; billingGroupMember: boolean; customLineItemArn?: string; customLineItemName?: string };
 type BillingAccount = { id: string; name: string; cma: string; autoSyncEnabled?: boolean; current: BillingPeriod; previous: BillingPeriod; historical?: BillingPeriod; history?: { date: string; action: string; amount: string }[] };
-type Snapshot = { lastScanAt: string; months: Record<PeriodKey, string>; historyMonth?: string; accounts: BillingAccount[]; diagnostics?: { viewWarnings?: Array<{ sourceAccountId?: string; viewName?: string }> } };
-type Payer = { accountId: string; remark: string; groupName: string; architecture: 'pma' | 'legacy_payer'; autoSyncOverrides?: Record<string, boolean>; lastScanAt: string; lastStatus: string; lastMessage: string; accountCount: number; pendingCount: number; blockedCount: number };
+type Snapshot = { lastScanAt: string; months: Record<PeriodKey, string>; historyMonth?: string; accounts: BillingAccount[]; diagnostics?: { groupStatus?: Partial<Record<PeriodKey | 'historical', string>>; viewWarnings?: Array<{ sourceAccountId?: string; viewName?: string; error?: string }> } };
+type Payer = { accountId: string; remark: string; groupName: string; architecture: 'pma' | 'cma' | 'legacy_payer'; parentPmaId?: string; autoSyncOverrides?: Record<string, boolean>; lastScanAt: string; lastStatus: string; lastMessage: string; accountCount: number; pendingCount: number; blockedCount: number };
 type ConfirmAction = 'sync' | 'delete';
 type RowFilter = 'all' | 'pending' | 'blocked' | 'synced' | 'enabled';
 type PayerState = 'pending' | 'abnormal' | 'unscanned' | 'normal';
@@ -26,6 +26,7 @@ const risky = (status: Status) => ['query_error', 'zero_risk', 'mapping_error', 
 const hasSupportCharge = (item: BillingPeriod) => (item.aws ?? 0) !== 0 || (item.synced ?? 0) !== 0;
 const money = (value: number | null | undefined) => value === null || value === undefined ? '—' : new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(value);
 const historicalMonthFor = (period: SelectedPeriod) => period === 'current' || period === 'previous' ? undefined : period;
+const rowKey = (account: BillingRow) => `${account.payerId}:${account.id}`;
 const unreadPeriod: BillingPeriod = { aws: null, synced: null, status: 'query_error', suggestion: '尚未读取', billingGroupMember: false };
 const payerStateText: Record<PayerState, string> = { pending: '待处理', abnormal: '异常', unscanned: '未扫描', normal: '正常' };
 
@@ -33,7 +34,7 @@ function accountAutoSyncEnabled(account: BillingAccount, payer?: Payer) {
   const override = payer?.autoSyncOverrides?.[account.id];
   if (typeof override === 'boolean') return override;
   if (typeof account.autoSyncEnabled === 'boolean') return account.autoSyncEnabled;
-  return payer?.architecture === 'pma';
+  return payer?.architecture === 'pma' || payer?.architecture === 'cma';
 }
 
 function withAutoSync(snapshot: Snapshot, accountId: string, enabled: boolean): Snapshot {
@@ -57,7 +58,7 @@ function billingPeriodOptions(): { value: SelectedPeriod; month: string; label: 
   });
 }
 
-export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) => void }) {
+export function SupportBillingPanel({ onNotice, onAddAccount }: { onNotice: (message: string) => void; onAddAccount?: (type: 'pma' | 'cma', parentId?: string) => void }) {
   const [open, setOpen] = useState(false);
   const [payers, setPayers] = useState<Payer[]>([]);
   const [payerQuery, setPayerQuery] = useState('');
@@ -140,7 +141,7 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
         const attention = next.filter((item) => payerState(item) !== 'normal');
         const current = next.find((item) => item.accountId === selectedPayerRef.current);
         const selected = attention.length ? (current && payerState(current) !== 'normal' ? current : attention[0]) : (current ?? next[0]);
-        await selectPayer(selected.accountId);
+        await selectPayer(selected.accountId, periodRef.current, selected.architecture !== 'cma');
       }
       else { selectedPayerRef.current = ''; setSelectedPayerId(''); setSnapshot(null); }
     } catch (error) {
@@ -153,7 +154,7 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
     } finally { openingRef.current = false; if (openRef.current) setLoadingList(false); }
   }
 
-  async function selectPayer(accountId: string, nextPeriod: SelectedPeriod = periodRef.current) {
+  async function selectPayer(accountId: string, nextPeriod: SelectedPeriod = periodRef.current, scanOnCacheMiss = payers.find((item) => item.accountId === accountId)?.architecture !== 'cma') {
     const cache = cacheRef.current;
     if (!cache || mutationRef.current || !allowedPayers.current.has(accountId)) return;
     if (!billingPeriodOptions().some((option) => option.value === nextPeriod)) nextPeriod = 'current';
@@ -167,7 +168,7 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
     setSelected([]);
     setRowFilter('all');
     setLoadError('');
-    const cached = cache.get(accountId, historyMonth);
+    const cached = scanOnCacheMiss ? cache.get(accountId, historyMonth) : undefined;
     setSnapshot(cached?.snapshot ?? null);
     setPreview(Boolean(cached?.preview));
     if (cached && snapshotIsFresh(cached.snapshot, Date.now(), historyMonth) && !cache.isLoading(accountId, historyMonth)) {
@@ -176,7 +177,7 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
     }
     setLoadingPayerId(accountId);
     try {
-      const value = await cache.load(accountId, false, historyMonth);
+      const value = await cache.load(accountId, false, historyMonth, scanOnCacheMiss);
       if (!openRef.current || version !== selectionVersion.current) return;
       setSnapshot(value.snapshot); setPreview(Boolean(value.preview));
     } catch (error) {
@@ -204,7 +205,7 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
     setLoadError('');
     setLoadingPayerId(ALL_PAYERS_ID);
     try {
-      const loaded = await Promise.allSettled(payers.map(async (item) => ({ accountId: item.accountId, value: await cache.load(item.accountId, false, historyMonth) })));
+      const loaded = await Promise.allSettled(payers.map(async (item) => ({ accountId: item.accountId, value: await cache.load(item.accountId, false, historyMonth, item.architecture !== 'cma') })));
       if (!openRef.current || version !== selectionVersion.current) return;
       const next: Record<string, Snapshot> = {};
       let previewMode = false;
@@ -274,7 +275,7 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
       const groupedTargets = new Map<string, string[]>();
       if (isAllPayers) {
         for (const account of selectedRows) groupedTargets.set(account.payerId, [...(groupedTargets.get(account.payerId) ?? []), account.id]);
-      } else groupedTargets.set(selectedPayerId, selected);
+      } else groupedTargets.set(selectedPayerId, selectedRows.map((account) => account.id));
       type ActionPayload = { snapshot?: Snapshot; summary?: { created?: number; updated?: number; deleted?: number; repaired?: number; failed?: number } };
       const results = await Promise.allSettled([...groupedTargets.entries()].map(async ([payerId, targets]) => ({ payerId, payload: await request({ action, accountId: payerId, period, targets }) as ActionPayload })));
       const fulfilled = results.filter((result): result is PromiseFulfilledResult<{ payerId: string; payload: ActionPayload }> => result.status === 'fulfilled');
@@ -367,11 +368,11 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
       const chargePriority = period === 'current' ? 0 : Number(hasSupportCharge(rightItem)) - Number(hasSupportCharge(leftItem));
       return chargePriority || rowPriority(leftItem) - rowPriority(rightItem) || left.name.localeCompare(right.name, 'zh-CN');
     });
-  const selectedRows = rows.filter((account) => selected.includes(account.id));
+  const selectedRows = rows.filter((account) => selected.includes(rowKey(account)));
   const selectableRows = rows.filter((account) => !readOnlyPeriod && safeToSync(periodItem(account).status));
-  const allSelectableSelected = selectableRows.length > 0 && selectableRows.every((account) => selected.includes(account.id));
+  const allSelectableSelected = selectableRows.length > 0 && selectableRows.every((account) => selected.includes(rowKey(account)));
   const syncable = !readOnlyPeriod && selectedRows.length > 0 && selectedRows.every((account) => safeToSync(periodItem(account).status));
-  const deletable = !readOnlyPeriod && selectedRows.length > 0 && selectedRows.every((account) => canDelete(account, recentPeriod, billingMonth));
+  const deletable = !readOnlyPeriod && selectedRows.length > 0 && selectedRows.every((account) => account.payerInfo?.architecture !== 'cma' && canDelete(account, recentPeriod, billingMonth));
   const summary = useMemo(() => {
     const values = sourceRows.map(periodItem);
     return { pending: values.filter(isPending).length, blocked: values.filter(isBlocked).length, synced: values.filter(isSynced).length, enabled: sourceRows.filter((account) => accountAutoSyncEnabled(account, account.payerInfo)).length };
@@ -383,6 +384,11 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
   const allPayerState: PayerState = payers.some((item) => payerState(item) === 'abnormal') ? 'abnormal' : payers.some((item) => payerState(item) === 'pending') ? 'pending' : payers.some((item) => payerState(item) === 'unscanned') ? 'unscanned' : 'normal';
   const allAttentionCount = payers.reduce((total, item) => total + item.pendingCount + item.blockedCount, 0);
   const allLastScanAt = Object.values(allSnapshots).map((item) => item.lastScanAt).filter(Boolean).sort().at(-1);
+  const cmaStatus = payer?.architecture === 'cma' && !loadError
+    ? snapshot?.diagnostics?.groupStatus?.[historicalMonth ? 'historical' : recentPeriod]
+      || snapshot?.diagnostics?.viewWarnings?.find((warning) => warning.sourceAccountId === payer.accountId)?.error
+      || (!snapshot?.lastScanAt && !busy ? '尚未扫描。点击「重新扫描」检查此 CMA 的原价账单组。' : '')
+    : '';
 
   return <>
     <button className={styles.trigger} onClick={() => void showPanel()}>Support 对账</button>
@@ -392,13 +398,18 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
         <header className={styles.heading}><span>BILLING CONTROL</span><h2>Business Support+ 对账</h2><p>{preview ? '本地预览，不执行 AWS 操作' : '自动核对费用，只处理通过安全校验的账单项'}</p></header>
         <div className={styles.toolbar}><div><b>{isAllPayers ? '全部代付' : payer?.remark ?? '选择代付账号'}</b><small>{isAllPayers ? (allLastScanAt ? `汇总 ${payers.length} 个代付 · 最近扫描 ${formatTime(allLastScanAt)}${busy ? ' · 正在更新' : ''}` : busy ? '正在读取全部代付...' : '尚未读取') : snapshot?.lastScanAt ? `最后扫描 ${formatTime(snapshot.lastScanAt)}${loadingPayerId === selectedPayerId ? ' · 正在更新' : ''}` : busy ? '正在读取账单...' : '尚未扫描'}</small></div><nav aria-label="选择账期">{periodOptions.map((option) => <button key={option.value} disabled={mutating || loadingList || !selectedPayerId} title={option.month} aria-pressed={period === option.value} className={period === option.value ? styles.active : ''} onClick={() => void (isAllPayers ? selectAllPayers(option.value) : selectPayer(selectedPayerId, option.value))}>{option.label}</button>)}</nav><button disabled={busy || preview || !selectedPayerId} onClick={() => void scan()}>{busy ? '处理中...' : isAllPayers ? '刷新全部代付' : '重新扫描'}</button></div>
         <div className={styles.layout}>
-          <aside className={styles.payers}><input value={payerQuery} onChange={(event) => setPayerQuery(event.target.value)} placeholder="搜索代付账号" /><button disabled={mutating || loadingList || payers.length === 0} title="汇总查看并刷新所有代付账号" className={isAllPayers ? styles.selectedPayer : ''} onClick={() => void selectAllPayers()}><i>全</i><span><strong>全部代付</strong><small>{payers.length} 个代付 · 成员 {payers.reduce((total, item) => total + item.accountCount, 0)}</small></span><em data-state={allPayerState}>{payerStateText[allPayerState]}{allAttentionCount > 0 && ` ${allAttentionCount} 个`}</em></button>{visiblePayers.length === 0 ? <p>没有符合条件的代付账号</p> : visiblePayers.map((item) => { const state = payerState(item); const detail = state === 'pending' ? `${item.pendingCount} 个` : state === 'abnormal' && item.blockedCount > 0 ? `${item.blockedCount} 个` : ''; return <button key={item.accountId} disabled={mutating || loadingList} title={item.lastMessage || payerStateText[state]} className={item.accountId === selectedPayerId ? styles.selectedPayer : ''} onClick={() => void selectPayer(item.accountId)}><i>{item.remark.slice(0, 1).toUpperCase()}</i><span><strong>{item.remark}</strong><small>{item.accountId} · {item.groupName} · 成员 {item.accountCount}</small><small>同步时间：{item.lastScanAt ? formatTime(item.lastScanAt) : '尚未同步'}</small></span><em data-state={state}>{payerStateText[state]}{detail && ` ${detail}`}</em></button>; })}</aside>
+          <aside className={styles.payers}>
+            {onAddAccount && <div className={styles.payerAdd}><strong>添加账号</strong><div>
+              <button type="button" disabled={mutating} onClick={() => { closePanel(); onAddAccount('pma'); }}>＋ PMA</button>
+              <button type="button" disabled={mutating} onClick={() => { closePanel(); onAddAccount('cma', payer?.architecture === 'pma' ? payer.accountId : payer?.parentPmaId); }}>＋ CMA</button>
+            </div></div>}<input value={payerQuery} onChange={(event) => setPayerQuery(event.target.value)} placeholder="搜索代付账号" /><button disabled={mutating || loadingList || payers.length === 0} title="汇总查看并刷新所有代付账号" className={isAllPayers ? styles.selectedPayer : ''} onClick={() => void selectAllPayers()}><i>全</i><span><strong>全部代付</strong><small>{payers.length} 个代付 · 成员 {payers.reduce((total, item) => total + item.accountCount, 0)}</small></span><em data-state={allPayerState}>{payerStateText[allPayerState]}{allAttentionCount > 0 && ` ${allAttentionCount} 个`}</em></button>{visiblePayers.length === 0 ? <p>没有符合条件的代付账号</p> : visiblePayers.map((item) => { const state = payerState(item); const detail = state === 'pending' ? `${item.pendingCount} 个` : state === 'abnormal' && item.blockedCount > 0 ? `${item.blockedCount} 个` : ''; return <button key={item.accountId} disabled={mutating || loadingList} title={item.lastMessage || payerStateText[state]} className={item.accountId === selectedPayerId ? styles.selectedPayer : ''} onClick={() => void selectPayer(item.accountId)}><i>{item.remark.slice(0, 1).toUpperCase()}</i><span><strong>{item.remark}</strong><small>{item.accountId} · {item.architecture === 'cma' ? '二级 CMA' : item.groupName} · 成员 {item.accountCount}</small><small>同步时间：{item.lastScanAt ? formatTime(item.lastScanAt) : '尚未同步'}</small></span><em data-state={state}>{payerStateText[state]}{detail && ` ${detail}`}</em></button>; })}</aside>
           <main className={styles.content}>
             {loadError && <p role="alert" style={{ color: '#ff8994', fontSize: 12, overflowWrap: 'anywhere' }}>{snapshot ? '更新失败，已保留上次数据。' : '读取失败。'}{loadError}</p>}
+            {cmaStatus && <p className={styles.readOnlyHint}>{cmaStatus}</p>}
             <div className={styles.stats}><button className={rowFilter === 'pending' ? styles.statActive : ''} onClick={() => { setRowFilter((current) => current === 'pending' ? 'all' : 'pending'); setSelected([]); }}><b>{summary.pending}</b>待处理</button><button className={rowFilter === 'synced' ? styles.statActive : ''} onClick={() => { setRowFilter((current) => current === 'synced' ? 'all' : 'synced'); setSelected([]); }}><b>{summary.synced}</b>已同步</button><button className={rowFilter === 'all' ? styles.statActive : ''} onClick={() => { setRowFilter('all'); setSelected([]); }}><b>{sourceRows.length}</b>全部账号</button><button className={rowFilter === 'blocked' ? styles.statActive : ''} onClick={() => { setRowFilter((current) => current === 'blocked' ? 'all' : 'blocked'); setSelected([]); }}><b>{summary.blocked}</b>已拦截</button><button className={rowFilter === 'enabled' ? styles.statActive : ''} onClick={() => { setRowFilter((current) => current === 'enabled' ? 'all' : 'enabled'); setSelected([]); }}><b>{summary.enabled}</b>自动同步开启</button><input value={memberQuery} onChange={(event) => setMemberQuery(event.target.value)} placeholder="搜索名称或账号 ID" /></div>
-            <div className={styles.actions}><span aria-live="polite">{selected.length > 0 ? `已选择 ${selected.length} 个账号` : ''}</span><div><button disabled={busy || selectableRows.length === 0} onClick={() => setSelected(allSelectableSelected ? [] : selectableRows.map((account) => account.id))}>{allSelectableSelected ? '取消全选' : '一键选择'}</button><button disabled={busy || !deletable} onClick={() => setConfirm('delete')}>删除账单项</button><button className={styles.primary} disabled={busy || !syncable} onClick={() => setConfirm('sync')}>同步选中</button></div></div>
+            <div className={styles.actions}><span aria-live="polite">{selected.length > 0 ? `已选择 ${selected.length} 个账号` : ''}</span><div><button disabled={busy || selectableRows.length === 0} onClick={() => setSelected(allSelectableSelected ? [] : selectableRows.map(rowKey))}>{allSelectableSelected ? '取消全选' : '一键选择'}</button><button disabled={busy || !deletable} onClick={() => setConfirm('delete')}>删除账单项</button><button className={styles.primary} disabled={busy || !syncable} onClick={() => setConfirm('sync')}>同步选中</button></div></div>
             {readOnlyPeriod && <p className={styles.readOnlyHint}>历史月份仅查看对账结果；AWS 只支持修改本月和上月账单。</p>}
-            <div className={styles.tableWrap}><table><thead><tr><th>选择</th><th>成员账号</th><th>账期</th><th>账单组 / 同步资格</th><th>自动同步</th><th>最近检查</th><th>AWS Support</th><th>当前同步</th><th>差额</th><th>状态</th></tr></thead><tbody>{busy && sourceRows.length === 0 ? <tr><td colSpan={10}>正在读取...</td></tr> : rows.length === 0 ? <tr><td colSpan={10}>暂无扫描结果</td></tr> : rows.map((account) => { const item = periodItem(account); const selectable = !readOnlyPeriod && (safeToSync(item.status) || canDelete(account, recentPeriod, billingMonth)); const difference = item.aws === null ? null : item.aws - (item.synced ?? 0); const autoSync = accountAutoSyncEnabled(account, account.payerInfo); const lastWrite = account.history?.find((entry) => entry.action !== '删除'); const visibleSnapshot = isAllPayers ? allSnapshots[account.payerId] : snapshot; const lastCheckedAt = visibleSnapshot?.lastScanAt ?? account.payerInfo?.lastScanAt; return <tr key={`${account.payerId}:${account.id}`} data-risk={risky(item.status)}><td><input type="checkbox" disabled={busy || !selectable} checked={selected.includes(account.id)} onChange={(event) => setSelected((current) => event.target.checked ? [...current, account.id] : current.filter((value) => value !== account.id))} /></td><td><strong>{account.name}</strong><small>{account.id}{isAllPayers ? ` · ${account.payerRemark}` : ''}</small></td><td className={styles.billingMonth}>{billingMonthLabel}</td><td>{billingGroupLabel(account.payerInfo?.architecture, account.cma, item, readOnlyPeriod)}</td><td><button type="button" aria-pressed={autoSync} title={autoSync ? '每天检查时允许自动同步；人工同步始终可用' : '自动写入已关闭；扫描展示和人工同步不受影响'} className={`${styles.autoSyncToggle} ${autoSync ? styles.autoSyncOn : styles.autoSyncOff}`} disabled={busy} onClick={() => void setAccountAutoSync(account, !autoSync)}>{autoSync ? '已开启' : '已关闭'}</button></td><td className={styles.lastSync}>{lastCheckedAt ? <><time dateTime={lastCheckedAt}>{formatTime(lastCheckedAt)}</time><small>{lastWrite ? `最近写入 ${formatTime(lastWrite.date)} · ${lastWrite.action}` : '检查完成，无需写入'}</small></> : '暂无检查记录'}</td><td>{money(item.aws)}</td><td>{money(item.synced)}</td><td>{difference === null ? '—' : `${difference > 0 ? '+' : ''}${money(difference)}`}</td><td><span data-status={item.status} title={item.suggestion}>{statusText[item.status] ?? item.suggestion}</span></td></tr>; })}</tbody></table></div>
+            <div className={styles.tableWrap}><table><thead><tr><th>选择</th><th>成员账号</th><th>账期</th><th>账单组 / 同步资格</th><th>自动同步</th><th>最近检查</th><th>AWS Support</th><th>当前同步</th><th>差额</th><th>状态</th></tr></thead><tbody>{busy && sourceRows.length === 0 ? <tr><td colSpan={10}>正在读取...</td></tr> : rows.length === 0 ? <tr><td colSpan={10}>暂无扫描结果</td></tr> : rows.map((account) => { const item = periodItem(account); const selectable = !readOnlyPeriod && (safeToSync(item.status) || (account.payerInfo?.architecture !== 'cma' && canDelete(account, recentPeriod, billingMonth))); const difference = item.aws === null ? null : item.aws - (item.synced ?? 0); const autoSync = accountAutoSyncEnabled(account, account.payerInfo); const lastWrite = account.history?.find((entry) => entry.action !== '删除'); const visibleSnapshot = isAllPayers ? allSnapshots[account.payerId] : snapshot; const lastCheckedAt = visibleSnapshot?.lastScanAt ?? account.payerInfo?.lastScanAt; return <tr key={`${account.payerId}:${account.id}`} data-risk={risky(item.status)}><td><input type="checkbox" disabled={busy || !selectable} checked={selected.includes(rowKey(account))} onChange={(event) => setSelected((current) => event.target.checked ? [...current, rowKey(account)] : current.filter((value) => value !== rowKey(account)))} /></td><td><strong>{account.name}</strong><small>{account.id}{isAllPayers ? ` · ${account.payerRemark}` : ''}</small></td><td className={styles.billingMonth}>{billingMonthLabel}</td><td>{billingGroupLabel(account.payerInfo?.architecture, account.cma, item, readOnlyPeriod)}</td><td><button type="button" aria-pressed={autoSync} title={autoSync ? '每天检查时允许自动同步；人工同步始终可用' : '自动写入已关闭；扫描展示和人工同步不受影响'} className={`${styles.autoSyncToggle} ${autoSync ? styles.autoSyncOn : styles.autoSyncOff}`} disabled={busy} onClick={() => void setAccountAutoSync(account, !autoSync)}>{autoSync ? '已开启' : '已关闭'}</button></td><td className={styles.lastSync}>{lastCheckedAt ? <><time dateTime={lastCheckedAt}>{formatTime(lastCheckedAt)}</time><small>{lastWrite ? `最近写入 ${formatTime(lastWrite.date)} · ${lastWrite.action}` : '检查完成，无需写入'}</small></> : '暂无检查记录'}</td><td>{money(item.aws)}</td><td>{money(item.synced)}</td><td>{difference === null ? '—' : `${difference > 0 ? '+' : ''}${money(difference)}`}</td><td><span data-status={item.status} title={item.suggestion}>{statusText[item.status] ?? item.suggestion}</span></td></tr>; })}</tbody></table></div>
           </main>
         </div>
         {confirm && <div className={styles.confirmLayer}><section className={styles.confirm}><span>CONFIRM ACTION</span><h3>{confirm === 'delete' ? '删除账单项' : '同步 Support 费用'}</h3><p>{busy ? '正在读取 AWS 数据并修正账单周期，请不要关闭页面。' : `将处理 ${selected.length} 个成员账号。系统会重新读取 AWS 数据，通过安全校验后才会写入。`}</p><div><button disabled={busy} onClick={() => setConfirm(null)}>取消</button><button className={styles.primary} disabled={busy} onClick={() => void perform()}>{busy ? '处理中...' : '确认执行'}</button></div></section></div>}
@@ -414,6 +425,7 @@ function canDelete(account: BillingAccount, period: PeriodKey, month?: string) {
 
 function billingGroupLabel(architecture: Payer['architecture'] | undefined, cma: string, item: BillingPeriod, readOnly: boolean) {
   if (architecture === 'pma') return cma;
+  if (architecture === 'cma') return cma;
   if ((item.aws ?? 0) > 0) {
     if (!item.billingGroupMember) return '未在账单组 · 不同步';
     return readOnly ? '已在账单组 · 历史只读' : '已在账单组';

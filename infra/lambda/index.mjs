@@ -86,7 +86,30 @@ function normalizeAccount(body) {
   if (!remark || remark.length > 100) throw new Error("Account remark is required");
   if (!/^[a-z]{2}(?:-gov)?-[a-z]+-\d$/.test(region)) throw new Error("Invalid AWS region");
   if (operationsAccountId === accountId) throw new Error("Operations account cannot be added");
-  return { accountId, remark, region, groupId, accountType };
+  const supportBillingParentPmaId = String(body.supportBillingParentPmaId || "").trim();
+  return { accountId, remark, region, groupId, accountType, supportBillingParentPmaId };
+}
+
+async function validateSupportBillingParent(account, identity) {
+  const parentId = account.supportBillingParentPmaId;
+  if (!parentId) return;
+  if (account.accountType !== "cma" || !/^\d{12}$/.test(parentId) || parentId === account.accountId) {
+    throw new Error("请选择有效的上级 PMA");
+  }
+  const parent = await dynamodb.send(new GetItemCommand({
+    TableName: accountsTable, Key: { accountId: { S: parentId } }, ConsistentRead: true,
+  }));
+  if (parent.Item?.accountType?.S !== "pma" || parent.Item.groupId?.S !== account.groupId) {
+    throw new Error("所选上级 PMA 不存在或不在同一门户分组");
+  }
+  const group = await dynamodb.send(new GetItemCommand({ TableName: groupsTable, Key: { groupId: { S: account.groupId } }, ConsistentRead: true }));
+  if (!["PMA", "CMA组"].includes(group.Item?.name?.S)) throw new Error("请在 PMA 分组内关联 CMA");
+  const access = await allowedGroupIds(identity);
+  if (access && !access.has(account.groupId)) {
+    const error = new Error("无权管理所选 PMA 分组");
+    error.statusCode = 403;
+    throw error;
+  }
 }
 
 async function ensureGroup(groupId) {
@@ -98,7 +121,7 @@ async function ensureGroup(groupId) {
 async function listAccounts(identity) {
   const result = await dynamodb.send(new ScanCommand({
     TableName: accountsTable,
-    ProjectionExpression: "accountId, #name, remark, #region, groupId, accountType, billingAccessConfirmedAt, billingAccessReminderRequired, createdAt, updatedAt",
+    ProjectionExpression: "accountId, #name, remark, #region, groupId, accountType, supportBillingParentPmaId, billingAccessConfirmedAt, billingAccessReminderRequired, createdAt, updatedAt",
     ExpressionAttributeNames: { "#name": "name", "#region": "region" },
   }));
   const access = await allowedGroupIds(identity);
@@ -108,6 +131,7 @@ async function listAccounts(identity) {
     region: item.region.S,
     groupId: item.groupId?.S || "",
     accountType: item.accountType?.S || "",
+    supportBillingParentPmaId: item.supportBillingParentPmaId?.S || "",
     billingAccessConfirmedAt: item.billingAccessConfirmedAt?.S || "",
     billingAccessReminderRequired: item.billingAccessReminderRequired?.BOOL === true,
     createdAt: item.createdAt?.S,
@@ -116,22 +140,23 @@ async function listAccounts(identity) {
     .sort((a, b) => String(a.name || a.remark || a.accountId || "").localeCompare(String(b.name || b.remark || b.accountId || ""), "zh-CN"));
 }
 
-async function saveAccount(body) {
+async function saveAccount(body, identity) {
   const account = normalizeAccount(body);
   await ensureGroup(account.groupId);
+  await validateSupportBillingParent(account, identity);
   const now = new Date().toISOString();
   await dynamodb.send(new PutItemCommand({
     TableName: accountsTable,
     Item: {
       accountId: { S: account.accountId }, name: { S: account.remark }, remark: { S: account.remark }, region: { S: account.region },
-      groupId: { S: account.groupId }, ...(account.accountType ? { accountType: { S: account.accountType } } : {}), billingAccessReminderRequired: { BOOL: true }, createdAt: { S: now }, updatedAt: { S: now },
+      groupId: { S: account.groupId }, ...(account.accountType ? { accountType: { S: account.accountType } } : {}), ...(account.supportBillingParentPmaId ? { supportBillingParentPmaId: { S: account.supportBillingParentPmaId } } : {}), billingAccessReminderRequired: { BOOL: true }, createdAt: { S: now }, updatedAt: { S: now },
     },
     ConditionExpression: "attribute_not_exists(accountId)",
   }));
   return { ...account, billingAccessConfirmedAt: "", billingAccessReminderRequired: true };
 }
 
-async function updateAccount(body) {
+async function updateAccount(body, identity) {
   const accountId = String(body.accountId || "").trim();
   if (!/^\d{12}$/.test(accountId)) throw new Error("Invalid AWS account ID");
   const current = await dynamodb.send(new GetItemCommand({ TableName: accountsTable, Key: { accountId: { S: accountId } }, ConsistentRead: true }));
@@ -156,21 +181,29 @@ async function updateAccount(body) {
   const region = String(body.region ?? current.Item.region?.S ?? "us-east-1").trim();
   const groupId = String(body.groupId ?? current.Item.groupId?.S ?? "").trim();
   const accountType = ["pma", "cma"].includes(String(body.accountType ?? current.Item.accountType?.S ?? "").trim()) ? String(body.accountType ?? current.Item.accountType?.S).trim() : "";
+  const supportBillingParentPmaId = accountType === "cma" && groupId === current.Item.groupId?.S
+    ? String(body.supportBillingParentPmaId ?? current.Item.supportBillingParentPmaId?.S ?? "").trim()
+    : String(body.supportBillingParentPmaId || "").trim();
   if (!remark || remark.length > 100) throw new Error("Account remark is required");
   if (!/^[a-z]{2}(?:-gov)?-[a-z]+-\d$/.test(region)) throw new Error("Invalid AWS region");
   await ensureGroup(groupId);
+  if (body.supportBillingParentPmaId !== undefined) await validateSupportBillingParent({ accountId, accountType, groupId, supportBillingParentPmaId }, identity);
+  const parentChanged = supportBillingParentPmaId !== (current.Item.supportBillingParentPmaId?.S || "");
+  const resetBillingFields = ["supportBillingSnapshot", "supportBillingLastScanAt", "supportBillingLastAutoSyncAt", "supportBillingLastStatus", "supportBillingLastMessage",
+    ...Object.keys(current.Item).filter((key) => /^supportBillingHistory_\d{6}$/.test(key))];
   const result = await dynamodb.send(new UpdateItemCommand({
     TableName: accountsTable,
     Key: { accountId: { S: accountId } },
-    UpdateExpression: "SET remark = :remark, #name = :remark, #region = :region, groupId = :groupId, accountType = :accountType, updatedAt = :updatedAt",
+    UpdateExpression: `SET remark = :remark, #name = :remark, #region = :region, groupId = :groupId, accountType = :accountType, supportBillingParentPmaId = :parent, updatedAt = :updatedAt${parentChanged ? ` REMOVE ${resetBillingFields.join(", ")}` : ""}`,
     ConditionExpression: "attribute_exists(accountId)",
     ExpressionAttributeNames: { "#name": "name", "#region": "region" },
-    ExpressionAttributeValues: { ":remark": { S: remark }, ":region": { S: region }, ":groupId": { S: groupId }, ":accountType": { S: accountType }, ":updatedAt": { S: new Date().toISOString() } },
+    ExpressionAttributeValues: { ":remark": { S: remark }, ":region": { S: region }, ":groupId": { S: groupId }, ":accountType": { S: accountType }, ":parent": { S: supportBillingParentPmaId }, ":updatedAt": { S: new Date().toISOString() } },
     ReturnValues: "ALL_NEW",
   }));
   return {
     accountId: result.Attributes.accountId.S, remark: result.Attributes.remark.S,
     region: result.Attributes.region.S, groupId: result.Attributes.groupId?.S || "", accountType: result.Attributes.accountType?.S || "",
+    supportBillingParentPmaId: result.Attributes.supportBillingParentPmaId?.S || "",
     billingAccessConfirmedAt: result.Attributes.billingAccessConfirmedAt?.S || "", billingAccessReminderRequired: result.Attributes.billingAccessReminderRequired?.BOOL === true,
   };
 }
@@ -344,8 +377,8 @@ export const handler = async (event) => {
     const identity = requestIdentity(event);
     await rememberIdentity(identity);
     if (method === "GET" && path === "/accounts") return response(200, { accounts: await listAccounts(identity) });
-    if (method === "POST" && path === "/accounts") { requireAdmin(identity); return response(201, { account: await saveAccount(parseBody(event)) }); }
-    if (method === "PATCH" && path === "/accounts") { requireAdmin(identity); return response(200, { account: await updateAccount(parseBody(event)) }); }
+    if (method === "POST" && path === "/accounts") { requireAdmin(identity); return response(201, { account: await saveAccount(parseBody(event), identity) }); }
+    if (method === "PATCH" && path === "/accounts") { requireAdmin(identity); return response(200, { account: await updateAccount(parseBody(event), identity) }); }
     if (method === "DELETE" && path === "/accounts") { requireAdmin(identity); return response(200, { account: await deleteAccount(parseBody(event)) }); }
     if (method === "GET" && path === "/groups") return response(200, { groups: await listGroups(identity) });
     if (method === "POST" && path === "/groups") { requireAdmin(identity); return response(201, { group: await createGroup(parseBody(event)) }); }

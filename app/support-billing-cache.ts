@@ -75,12 +75,12 @@ export class SupportBillingCache<T extends SnapshotMetadata> {
 
   isLoading(accountId: string, historyMonth?: string) { return this.pending.has(this.entryKey(accountId, historyMonth)); }
 
-  load(accountId: string, force = false, historyMonth?: string): Promise<CachedBillingSnapshot<T>> {
+  load(accountId: string, force = false, historyMonth?: string, scanOnCacheMiss = true): Promise<CachedBillingSnapshot<T>> {
     const id = this.entryKey(accountId, historyMonth);
     const pending = this.pending.get(id);
     if (pending) return pending;
     const cached = this.get(accountId, historyMonth);
-    if (!force && cached && snapshotIsFresh(cached.snapshot, Date.now(), historyMonth)) return Promise.resolve(cached);
+    if (!force && scanOnCacheMiss && cached && snapshotIsFresh(cached.snapshot, Date.now(), historyMonth)) return Promise.resolve(cached);
     const failure = this.failures.get(id);
     if (!force && failure && failure.until > Date.now()) return Promise.reject(failure.error);
 
@@ -90,8 +90,9 @@ export class SupportBillingCache<T extends SnapshotMetadata> {
         if (saved.snapshot && validSnapshot(saved.snapshot) && saved.snapshot.historyMonth === historyMonth) {
           const value = { snapshot: saved.snapshot, preview: Boolean(saved.preview), skipped: Boolean(saved.skipped), message: saved.message };
           this.put(accountId, value, historyMonth);
-          if (snapshotIsFresh(value.snapshot, Date.now(), historyMonth)) return value;
+          if (!scanOnCacheMiss || snapshotIsFresh(value.snapshot, Date.now(), historyMonth)) return value;
         }
+        if (!scanOnCacheMiss) throw new Error("暂无已保存的账单数据，请按需扫描");
       }
       const scanned = await this.request({ action: 'scan', accountId, ...(historyMonth ? { period: historyMonth } : {}) });
       if (!scanned.snapshot || !validSnapshot(scanned.snapshot) || scanned.snapshot.historyMonth !== historyMonth || !Number.isFinite(Date.parse(scanned.snapshot.lastScanAt))) throw new Error('扫描未返回所选月份的有效账单数据');

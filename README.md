@@ -2,6 +2,12 @@
 
 AWS 多账号统一访问中心。账号记录由 DynamoDB 保存，控制台临时会话由 Lambda Broker 和 STS 签发。
 
+## Support 对账接入
+
+管理员可在「Support 对账」窗口左侧添加 PMA 或 CMA。已登记的 CMA 可以直接关联上级 PMA，无需再建账号记录或填写 AK/SK。关联后选择该 CMA，点「重新扫描」验证账单权限。
+
+二级对账只处理该 CMA 当期唯一启用的 `yuanjia`（原价）账单组。以上级 PMA 记录的当期 Support 金额为准，并先核对客户账单已经显示的费用。未找到原价组、账单未更新或发现已有其他费用时不会自动写入。功能上线时须同时更新网页和 Lambda Broker。
+
 ## Docker
 
 ```bash
