@@ -151,10 +151,27 @@ test("secondary markers use the matching PMA, customer, CMA and month, not amoun
   const markers = verifiedSecondaryMembers(cmaId, snapshot);
   assert.deepEqual(markers, [{ cmaId, parentPmaId: pmaId, memberId: member, month: "2026-12" }]);
   const lookup = secondaryMembershipIndex(markers);
-  assert.equal(lookup.get(`${pmaId}:${member}:2026-12`), cmaId);
+  assert.equal(lookup.get(`${pmaId}:${member}:2026-12`)?.cmaId, cmaId);
   assert.equal(lookup.get(`${pmaId}:${member}:2026-11`), undefined);
   assert.equal(lookup.get(`${pmaId}:${otherMember}:2026-12`), undefined);
   assert.equal(secondaryMembershipIndex([...markers, { ...markers[0], cmaId: "888888888888" }]).get(`${pmaId}:${member}:2026-12`), null);
+});
+
+test("an existing original-group charge waiting on the customer's bill has a separate secondary indicator", async () => {
+  const fixture = fixtures({ items: [managed], upstream: [row(member, 25)] });
+  const scanned = await scan(fixture);
+  const snapshot = { ...scanned, months: { current: "2026-12", previous: "2026-11" } };
+  const item = snapshot.accounts[0].current;
+  assert.equal(item.status, "data_pending");
+  assert.equal(item.customerViewRead, true);
+  assert.equal(item.customerViewVerified, undefined);
+  const expected = [{ cmaId, parentPmaId: pmaId, memberId: member, month: "2026-12", awaitingVisibility: true }];
+  assert.deepEqual(verifiedSecondaryMembers(cmaId, snapshot), expected);
+  assert.equal((await write(fixture, scanned)).summary.created, 0);
+  delete item.customerViewRead; // On-disk snapshots from the earlier deployment.
+  assert.deepEqual(verifiedSecondaryMembers(cmaId, snapshot), expected);
+  snapshot.diagnostics.viewWarnings = [{ period: "current", error: "Customer view API failed" }];
+  assert.deepEqual(verifiedSecondaryMembers(cmaId, snapshot), []);
 });
 
 test("multiple PMAs reporting the same CMA, or an unreadable inventory, block discovery", async () => {

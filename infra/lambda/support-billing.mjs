@@ -660,6 +660,7 @@ export async function scanCma(payer, clients, periods, discovery) {
       warn(period, `无法核对客户账单：${error.message || error}`);
     }
     for (const { id, item } of check) {
+      item.customerViewRead = Boolean(visible);
       const customer = visible?.get(id);
       if (!customer || (item.synced > 0 && cents(customer.conductor) === 0 && !customer.support)) {
         holding(item, "data_pending", "客户账单数据未更新，暂不写入");
