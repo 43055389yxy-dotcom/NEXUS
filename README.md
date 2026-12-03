@@ -10,9 +10,9 @@ Business Support+ 对账由 EventBridge 每天北京时间 14:15 触发调度判
 
 ## Support 对账接入
 
-管理员可在「Support 对账」窗口左侧添加 PMA 或 CMA。已登记的 CMA 可以直接关联上级 PMA，无需再建账号记录或填写 AK/SK。关联后选择该 CMA，点「重新扫描」验证账单权限。
+管理员使用 NEXUS 外层的「添加账号」登记 PMA 或 CMA。旧 CMA 开通原价组后，可在 NEXUS 移除旧登记、在对应 AWS 账号中运行更新后的 CloudShell 命令，再重新添加。命令更新现有角色的账单策略，不创建 AK/SK。
 
-二级对账只处理该 CMA 当期唯一启用的 `yuanjia`（原价）账单组。以上级 PMA 记录的当期 Support 金额为准，并先核对客户账单已经显示的费用。未找到原价组、账单未更新或发现已有其他费用时不会自动写入。功能上线时须同时更新网页和 Lambda Broker。
+二级对账沿用现有账单任务的排程，从已登记的 PMA 账单转账视图识别 CMA 所属关系，无需手动绑定。只处理该 CMA 当期唯一启用的 `yuanjia`（原价）账单组，按同账号、同账期核对 Support 费用和客户已可见的费用；不确定时不写入。Jenkins 的 `infra/deploy-lambda.sh` 更新 Lambda Broker 和现有独立 Support 定时函数的代码，不改定时规则。
 
 ## Docker
 
