@@ -1,16 +1,17 @@
 'use client';
 
 import { useMemo, useRef, useState } from 'react';
+import { secondaryMembershipIndex, verifiedSecondaryMembers } from '../infra/lambda/support-secondary-status.mjs';
 import { SupportBillingCache, snapshotIsFresh } from './support-billing-cache';
 import styles from './support-billing.module.css';
 
 type PeriodKey = 'current' | 'previous';
 type SelectedPeriod = PeriodKey | `${number}-${number}`;
-type Status = 'normal' | 'create' | 'update' | 'native_visible' | 'query_error' | 'data_pending' | 'zero_risk' | 'mapping_error' | 'mapping_ignored' | 'duplicate_cli' | 'period_range_error' | 'manual_deleted';
-type BillingPeriod = { aws: number | null; synced: number | null; status: Status; suggestion: string; billingGroupMember: boolean; customLineItemArn?: string; customLineItemName?: string; customerViewVerified?: boolean };
+type Status = 'normal' | 'create' | 'update' | 'native_visible' | 'query_error' | 'data_pending' | 'zero_risk' | 'mapping_error' | 'mapping_ignored' | 'duplicate_cli' | 'period_range_error' | 'manual_deleted' | 'secondary_skipped';
+type BillingPeriod = { aws: number | null; synced: number | null; status: Status; suggestion: string; billingGroupMember: boolean; customLineItemArn?: string; customLineItemName?: string; customerViewVerified?: boolean; sourceCmaAccountId?: string; parentPmaAccountId?: string };
 type BillingAccount = { id: string; name: string; cma: string; autoSyncEnabled?: boolean; current: BillingPeriod; previous: BillingPeriod; historical?: BillingPeriod; history?: { date: string; action: string; amount: string }[] };
-type Snapshot = { lastScanAt: string; months: Record<PeriodKey, string>; historyMonth?: string; accounts: BillingAccount[]; diagnostics?: { groupStatus?: Partial<Record<PeriodKey | 'historical', string>>; viewWarnings?: Array<{ sourceAccountId?: string; viewName?: string; error?: string }> } };
-type Payer = { accountId: string; remark: string; groupName: string; architecture: 'pma' | 'cma' | 'legacy_payer'; autoSyncOverrides?: Record<string, boolean>; lastScanAt: string; lastStatus: string; lastMessage: string; accountCount: number; pendingCount: number; blockedCount: number };
+type Snapshot = { lastScanAt: string; months: Record<PeriodKey, string>; historyMonth?: string; accounts: BillingAccount[]; diagnostics?: { groupStatus?: Partial<Record<PeriodKey | 'historical', string>>; secondaryAccessSkipped?: Partial<Record<PeriodKey | 'historical', boolean>>; viewWarnings?: Array<{ sourceAccountId?: string; viewName?: string; error?: string }> } };
+type Payer = { accountId: string; remark: string; groupName: string; architecture: 'pma' | 'cma' | 'legacy_payer'; autoSyncOverrides?: Record<string, boolean>; lastScanAt: string; lastStatus: string; lastMessage: string; accountCount: number; pendingCount: number; blockedCount: number; secondaryMembers?: ReturnType<typeof verifiedSecondaryMembers> };
 type ConfirmAction = 'sync' | 'delete';
 type RowFilter = 'all' | 'pending' | 'blocked' | 'synced' | 'enabled';
 type PayerState = 'pending' | 'abnormal' | 'unscanned' | 'normal';
@@ -19,7 +20,7 @@ type BillingRow = BillingAccount & { payerId: string; payerRemark: string; payer
 const ALL_PAYERS_ID = '__all_payers__';
 
 const statusText: Record<Status, string> = {
-  normal: '金额一致', create: '待创建', update: '待更新', native_visible: '原生可见', query_error: '处理失败', data_pending: '数据待更新', zero_risk: '疑似清零', mapping_error: '映射异常', mapping_ignored: '已通过', duplicate_cli: '重复账单', period_range_error: '周期待修正', manual_deleted: '已人工删除',
+  normal: '金额一致', create: '待创建', update: '待更新', native_visible: '原生可见', query_error: '处理失败', data_pending: '数据待更新', zero_risk: '疑似清零', mapping_error: '映射异常', mapping_ignored: '已通过', duplicate_cli: '重复账单', period_range_error: '周期待修正', manual_deleted: '已人工删除', secondary_skipped: '仅一级',
 };
 const safeToSync = (status: Status) => ['create', 'update', 'query_error', 'period_range_error'].includes(status);
 const risky = (status: Status) => ['query_error', 'zero_risk', 'mapping_error', 'duplicate_cli', 'period_range_error'].includes(status);
@@ -113,13 +114,17 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
           if (cacheRef.current !== cache) return;
           if (!historyMonth) setPayers((current) => current.map((item) => {
             if (item.accountId !== accountId) return item;
-            const isNewerScan = Date.parse(value.snapshot.lastScanAt) > Date.parse(item.lastScanAt || '');
+            const isNewerScan = Date.parse(value.snapshot.lastScanAt) > (Date.parse(item.lastScanAt) || 0);
+            if (!isNewerScan) return item;
             const warningCount = new Set((value.snapshot.diagnostics?.viewWarnings || []).map((warning) => warning.sourceAccountId || warning.viewName)).size;
+            const members = item.architecture === 'cma' ? verifiedSecondaryMembers(accountId, value.snapshot) : [];
+            const onlyFirstLevel = value.snapshot.diagnostics?.secondaryAccessSkipped?.current && !members.some((member) => member.month === value.snapshot.months.current);
             return {
               ...item,
               lastScanAt: value.snapshot.lastScanAt,
-              lastStatus: warningCount ? 'partial' : isNewerScan ? 'success' : item.lastStatus,
-              lastMessage: warningCount ? `${warningCount} 个账单视图数据待更新` : isNewerScan ? '' : item.lastMessage,
+              lastStatus: warningCount ? 'partial' : onlyFirstLevel ? 'secondary_skipped' : 'success',
+              lastMessage: warningCount ? `${warningCount} 个账单视图数据待更新` : value.snapshot.diagnostics?.groupStatus?.current ?? '',
+              ...(item.architecture === 'cma' ? { secondaryMembers: members } : {}),
               accountCount: value.snapshot.accounts.length,
               pendingCount: value.snapshot.accounts.filter((account) => safeToSync(account.current.status)).length,
               blockedCount: value.snapshot.accounts.filter((account) => risky(account.current.status) && !safeToSync(account.current.status)).length,
@@ -239,20 +244,25 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
         let accounts = 0;
         let failures = 0;
         let skipped = 0;
+        const notifyAccounts: string[] = [];
         for (const item of payers) {
           if (!openRef.current || version !== selectionVersion.current) return;
           try {
             const value = await cache.load(item.accountId, true, historyMonth) as { snapshot: Snapshot; preview?: boolean; skipped?: boolean };
             next[item.accountId] = value.snapshot;
             accounts += value.snapshot.accounts.length;
-            if (value.skipped) skipped += 1;
+            const checkedPeriod = historyMonth ? 'historical' : periodRef.current === 'previous' ? 'previous' : 'current';
+            const onlyFirst = item.architecture === 'cma' && value.snapshot.diagnostics?.secondaryAccessSkipped?.[checkedPeriod]
+              && !value.snapshot.diagnostics?.viewWarnings?.length;
+            if (value.skipped || onlyFirst) skipped += 1;
+            if (!onlyFirst) notifyAccounts.push(item.accountId);
             setAllSnapshots({ ...next });
           } catch { failures += 1; }
         }
         if (!openRef.current || version !== selectionVersion.current) return;
         setAllSnapshots(next);
         if (failures) setLoadError(`${failures} 个代付账号扫描失败，其他结果已更新。`);
-        try { await request({ action: 'notify_scan_summary', accountIds: payers.map((item) => item.accountId) }); }
+        try { if (notifyAccounts.length) await request({ action: 'notify_scan_summary', accountIds: notifyAccounts }); }
         catch (error) {
           const message = error instanceof Error ? error.message : '群通知发送失败';
           setLoadError(`扫描已完成，但${message}`);
@@ -264,6 +274,12 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
       if (!openRef.current || version !== selectionVersion.current) return;
       setSnapshot(value.snapshot);
       setSelected([]);
+      const checkedPeriod = historicalMonthFor(periodRef.current) ? 'historical' : periodRef.current === 'previous' ? 'previous' : 'current';
+      if (payers.find((item) => item.accountId === accountId)?.architecture === 'cma' && value.snapshot.diagnostics?.secondaryAccessSkipped?.[checkedPeriod]
+        && !value.snapshot.diagnostics?.viewWarnings?.length) {
+        onNotice(value.snapshot.diagnostics.groupStatus?.[checkedPeriod] || '缺少二级账单权限，仅一级对账');
+        return;
+      }
       try { await request({ action: 'notify_scan_summary', accountIds: [accountId] }); }
       catch (error) {
         const message = error instanceof Error ? error.message : '群通知发送失败';
@@ -310,7 +326,12 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
       setPayers((current) => current.map((item) => {
         const update = statusUpdates.get(item.accountId);
         if (!update) return item;
-        return { ...item, lastScanAt: update.snapshot.lastScanAt, lastStatus: update.failed > 0 ? 'partial' : 'success', lastMessage: update.failed > 0 ? `${update.failed} 个账号处理失败` : '' };
+        const members = item.architecture === 'cma' ? verifiedSecondaryMembers(item.accountId, update.snapshot) : [];
+        const skipped = update.snapshot.diagnostics?.secondaryAccessSkipped?.current && !members.some((member) => member.month === update.snapshot.months.current);
+        return { ...item, lastScanAt: update.snapshot.lastScanAt, lastStatus: update.failed > 0 || update.snapshot.diagnostics?.viewWarnings?.length ? 'partial' : skipped ? 'secondary_skipped' : 'success',
+          lastMessage: update.failed > 0 ? `${update.failed} 个账号处理失败` : update.snapshot.diagnostics?.groupStatus?.current ?? '',
+          ...(item.architecture === 'cma' ? { secondaryMembers: members } : {}),
+        };
       }));
       setSelected([]);
       setConfirm(null);
@@ -359,6 +380,14 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
   const recentPeriod: PeriodKey = period === 'previous' ? 'previous' : 'current';
   const billingMonth = historicalMonth ?? snapshot?.months[recentPeriod] ?? periodOptions.find((option) => option.value === period)?.month;
   const billingMonthLabel = billingMonth ? `${billingMonth.slice(0, 4)}年${Number(billingMonth.slice(5, 7))}月` : '尚未读取';
+  const secondaryIndex = useMemo(() => secondaryMembershipIndex(payers.flatMap((item) => item.architecture === 'cma' && item.lastStatus !== 'failed' ? item.secondaryMembers ?? [] : [])), [payers]);
+  const hasSecondary = (row: BillingRow, item: BillingPeriod, month?: string) => {
+    if (readOnlyPeriod || !month) return false;
+    if (row.payerInfo?.architecture === 'cma') return item.billingGroupMember && item.customerViewVerified && ['normal', 'create', 'update'].includes(item.status);
+    if (row.payerInfo?.architecture !== 'pma' || item.status === 'mapping_error' || item.status === 'query_error' || item.status === 'data_pending') return false;
+    const cmaId = secondaryIndex.get(`${row.payerId}:${row.id}:${month}`);
+    return Boolean(cmaId && (!item.sourceCmaAccountId || item.sourceCmaAccountId === cmaId));
+  };
   const needle = memberQuery.trim().toLocaleLowerCase('zh-CN');
   const periodItem = (account: BillingAccount) => historicalMonth ? account.historical ?? unreadPeriod : account[recentPeriod];
   const isPending = (item: BillingPeriod) => safeToSync(item.status);
@@ -410,14 +439,14 @@ export function SupportBillingPanel({ onNotice }: { onNotice: (message: string) 
         <div className={styles.toolbar}><div><b>{isAllPayers ? '全部代付' : payer?.remark ?? '选择代付账号'}</b><small>{isAllPayers ? (allLastScanAt ? `汇总 ${payers.length} 个代付 · 最近扫描 ${formatTime(allLastScanAt)}${busy ? ' · 正在更新' : ''}` : busy ? '正在读取全部代付...' : '尚未读取') : snapshot?.lastScanAt ? `最后扫描 ${formatTime(snapshot.lastScanAt)}${loadingPayerId === selectedPayerId ? ' · 正在更新' : ''}` : busy ? '正在读取账单...' : '尚未扫描'}</small></div><nav aria-label="选择账期">{periodOptions.map((option) => <button key={option.value} disabled={mutating || loadingList || !selectedPayerId} title={option.month} aria-pressed={period === option.value} className={period === option.value ? styles.active : ''} onClick={() => void (isAllPayers ? selectAllPayers(option.value) : selectPayer(selectedPayerId, option.value))}>{option.label}</button>)}</nav><button disabled={busy || preview || !selectedPayerId} onClick={() => void scan()}>{busy ? '处理中...' : isAllPayers ? '刷新全部代付' : '重新扫描'}</button></div>
         <div className={styles.layout}>
           <aside className={styles.payers}>
-            <input value={payerQuery} onChange={(event) => setPayerQuery(event.target.value)} placeholder="搜索代付账号" /><button disabled={mutating || loadingList || payers.length === 0} title="汇总查看并刷新所有代付账号" className={isAllPayers ? styles.selectedPayer : ''} onClick={() => void selectAllPayers()}><i>全</i><span><strong>全部代付</strong><small>{payers.length} 个代付 · 成员 {payers.reduce((total, item) => total + item.accountCount, 0)}</small></span><em data-state={allPayerState}>{payerStateText[allPayerState]}{allAttentionCount > 0 && ` ${allAttentionCount} 个`}</em></button>{visiblePayers.length === 0 ? <p>没有符合条件的代付账号</p> : visiblePayers.map((item) => { const state = payerState(item); const detail = state === 'pending' ? `${item.pendingCount} 个` : state === 'abnormal' && item.blockedCount > 0 ? `${item.blockedCount} 个` : ''; return <button key={item.accountId} disabled={mutating || loadingList} title={item.lastMessage || payerStateText[state]} className={item.accountId === selectedPayerId ? styles.selectedPayer : ''} onClick={() => void selectPayer(item.accountId)}><i>{item.remark.slice(0, 1).toUpperCase()}</i><span><strong>{item.remark}</strong><small>{item.accountId} · {item.architecture === 'cma' ? '二级 CMA' : item.groupName} · 成员 {item.accountCount}</small><small>同步时间：{item.lastScanAt ? formatTime(item.lastScanAt) : '尚未同步'}</small></span><em data-state={state}>{payerStateText[state]}{detail && ` ${detail}`}</em></button>; })}</aside>
+            <input value={payerQuery} onChange={(event) => setPayerQuery(event.target.value)} placeholder="搜索代付账号" /><button disabled={mutating || loadingList || payers.length === 0} title="汇总查看并刷新所有代付账号" className={isAllPayers ? styles.selectedPayer : ''} onClick={() => void selectAllPayers()}><i>全</i><span><strong>全部代付</strong><small>{payers.length} 个代付 · 成员 {payers.reduce((total, item) => total + item.accountCount, 0)}</small></span><em data-state={allPayerState}>{payerStateText[allPayerState]}{allAttentionCount > 0 && ` ${allAttentionCount} 个`}</em></button>{visiblePayers.length === 0 ? <p>没有符合条件的代付账号</p> : visiblePayers.map((item) => { const state = payerState(item); const detail = state === 'pending' ? `${item.pendingCount} 个` : state === 'abnormal' && item.blockedCount > 0 ? `${item.blockedCount} 个` : ''; return <button key={item.accountId} disabled={mutating || loadingList} title={item.lastMessage || payerStateText[state]} className={item.accountId === selectedPayerId ? styles.selectedPayer : ''} onClick={() => void selectPayer(item.accountId)}><i>{item.remark.slice(0, 1).toUpperCase()}</i><span><strong>{item.remark}</strong><small>{item.accountId} · {item.architecture === 'cma' ? '二级 CMA' : item.groupName} · 成员 {item.accountCount}</small><small>同步时间：{item.lastScanAt ? formatTime(item.lastScanAt) : '尚未同步'}</small></span><em data-state={state}>{state === 'normal' && item.lastStatus === 'secondary_skipped' ? '仅一级' : payerStateText[state]}{detail && ` ${detail}`}</em></button>; })}</aside>
           <main className={styles.content}>
             {loadError && <p role="alert" style={{ color: '#ff8994', fontSize: 12, overflowWrap: 'anywhere' }}>{snapshot ? '更新失败，已保留上次数据。' : '读取失败。'}{loadError}</p>}
             {cmaStatus && <p className={styles.readOnlyHint}>{cmaStatus}</p>}
             <div className={styles.stats}><button className={rowFilter === 'pending' ? styles.statActive : ''} onClick={() => { setRowFilter((current) => current === 'pending' ? 'all' : 'pending'); setSelected([]); }}><b>{summary.pending}</b>待处理</button><button className={rowFilter === 'synced' ? styles.statActive : ''} onClick={() => { setRowFilter((current) => current === 'synced' ? 'all' : 'synced'); setSelected([]); }}><b>{summary.synced}</b>已同步</button><button className={rowFilter === 'all' ? styles.statActive : ''} onClick={() => { setRowFilter('all'); setSelected([]); }}><b>{sourceRows.length}</b>全部账号</button><button className={rowFilter === 'blocked' ? styles.statActive : ''} onClick={() => { setRowFilter((current) => current === 'blocked' ? 'all' : 'blocked'); setSelected([]); }}><b>{summary.blocked}</b>已拦截</button><button className={rowFilter === 'enabled' ? styles.statActive : ''} onClick={() => { setRowFilter((current) => current === 'enabled' ? 'all' : 'enabled'); setSelected([]); }}><b>{summary.enabled}</b>自动同步开启</button><input value={memberQuery} onChange={(event) => setMemberQuery(event.target.value)} placeholder="搜索名称或账号 ID" /></div>
             <div className={styles.actions}><span aria-live="polite">{selected.length > 0 ? `已选择 ${selected.length} 个账号` : ''}</span><div><button disabled={busy || selectableRows.length === 0} onClick={() => setSelected(allSelectableSelected ? [] : selectableRows.map(rowKey))}>{allSelectableSelected ? '取消全选' : '一键选择'}</button><button disabled={busy || !deletable} onClick={() => setConfirm('delete')}>删除账单项</button><button className={styles.primary} disabled={busy || !syncable} onClick={() => setConfirm('sync')}>同步选中</button></div></div>
             {readOnlyPeriod && <p className={styles.readOnlyHint}>历史月份仅查看对账结果；AWS 只支持修改本月和上月账单。</p>}
-            <div className={styles.tableWrap}><table><thead><tr><th>选择</th><th>成员账号</th><th>账期</th><th>账单组 / 同步资格</th><th>自动同步</th><th>最近检查</th><th>AWS Support</th><th>当前同步</th><th>差额</th><th>状态</th></tr></thead><tbody>{busy && sourceRows.length === 0 ? <tr><td colSpan={10}>正在读取...</td></tr> : rows.length === 0 ? <tr><td colSpan={10}>暂无扫描结果</td></tr> : rows.map((account) => { const item = periodItem(account); const selectable = !readOnlyPeriod && (safeToSync(item.status) || (account.payerInfo?.architecture !== 'cma' && canDelete(account, recentPeriod, billingMonth))); const difference = item.aws === null ? null : item.aws - (item.synced ?? 0); const secondary = account.payerInfo?.architecture === 'cma'; const autoSync = accountAutoSyncEnabled(account, account.payerInfo); const lastWrite = account.history?.find((entry) => entry.action !== '删除'); const visibleSnapshot = isAllPayers ? allSnapshots[account.payerId] : snapshot; const lastCheckedAt = visibleSnapshot?.lastScanAt ?? account.payerInfo?.lastScanAt; return <tr key={`${account.payerId}:${account.id}`} data-risk={risky(item.status)}><td><input type="checkbox" disabled={busy || !selectable} checked={selected.includes(rowKey(account))} onChange={(event) => setSelected((current) => event.target.checked ? [...current, rowKey(account)] : current.filter((value) => value !== rowKey(account)))} /></td><td><strong>{account.name}</strong><small>{account.id}{isAllPayers ? ` · ${account.payerRemark}` : ''}</small></td><td className={styles.billingMonth}>{billingMonthLabel}</td><td>{billingGroupLabel(account.payerInfo?.architecture, account.cma, item, readOnlyPeriod)}</td><td>{secondary ? '—' : <button type="button" aria-pressed={autoSync} title={autoSync ? '每天检查时允许自动同步；人工同步始终可用' : '自动写入已关闭；扫描展示和人工同步不受影响'} className={`${styles.autoSyncToggle} ${autoSync ? styles.autoSyncOn : styles.autoSyncOff}`} disabled={busy} onClick={() => void setAccountAutoSync(account, !autoSync)}>{autoSync ? '已开启' : '已关闭'}</button>}</td><td className={styles.lastSync}>{lastCheckedAt ? <><time dateTime={lastCheckedAt}>{formatTime(lastCheckedAt)}</time><small>{lastWrite ? `最近写入 ${formatTime(lastWrite.date)} · ${lastWrite.action}` : '检查完成，无需写入'}</small></> : '暂无检查记录'}</td><td>{money(item.aws)}</td><td>{money(item.synced)}</td><td>{difference === null ? '—' : `${difference > 0 ? '+' : ''}${money(difference)}`}</td><td><span data-status={item.status} title={item.suggestion}>{secondary && item.customerViewVerified && isSynced(item) ? '已同步至二级账单组' : statusText[item.status] ?? item.suggestion}</span></td></tr>; })}</tbody></table></div>
+            <div className={styles.tableWrap}><table><thead><tr><th>选择</th><th>成员账号</th><th>账期</th><th>账单组 / 同步资格</th><th>自动同步</th><th>最近检查</th><th>AWS Support</th><th>当前同步</th><th>差额</th><th>状态</th></tr></thead><tbody>{busy && sourceRows.length === 0 ? <tr><td colSpan={10}>正在读取...</td></tr> : rows.length === 0 ? <tr><td colSpan={10}>暂无扫描结果</td></tr> : rows.map((account) => { const item = periodItem(account); const selectable = !readOnlyPeriod && (safeToSync(item.status) || (account.payerInfo?.architecture !== 'cma' && canDelete(account, recentPeriod, billingMonth))); const difference = item.aws === null ? null : item.aws - (item.synced ?? 0); const secondary = account.payerInfo?.architecture === 'cma'; const autoSync = accountAutoSyncEnabled(account, account.payerInfo); const lastWrite = account.history?.find((entry) => entry.action !== '删除'); const visibleSnapshot = isAllPayers ? allSnapshots[account.payerId] : snapshot; const lastCheckedAt = visibleSnapshot?.lastScanAt ?? account.payerInfo?.lastScanAt; return <tr key={`${account.payerId}:${account.id}`} data-risk={risky(item.status)}><td><input type="checkbox" disabled={busy || !selectable} checked={selected.includes(rowKey(account))} onChange={(event) => setSelected((current) => event.target.checked ? [...current, rowKey(account)] : current.filter((value) => value !== rowKey(account)))} /></td><td><strong>{account.name}</strong><small>{account.id}{isAllPayers ? ` · ${account.payerRemark}` : ''}</small></td><td className={styles.billingMonth}>{billingMonthLabel}</td><td>{billingGroupLabel(account.payerInfo?.architecture, account.cma, item, readOnlyPeriod)}</td><td>{secondary ? '—' : <button type="button" aria-pressed={autoSync} title={autoSync ? '每天检查时允许自动同步；人工同步始终可用' : '自动写入已关闭；扫描展示和人工同步不受影响'} className={`${styles.autoSyncToggle} ${autoSync ? styles.autoSyncOn : styles.autoSyncOff}`} disabled={busy} onClick={() => void setAccountAutoSync(account, !autoSync)}>{autoSync ? '已开启' : '已关闭'}</button>}</td><td className={styles.lastSync}>{lastCheckedAt ? <><time dateTime={lastCheckedAt}>{formatTime(lastCheckedAt)}</time><small>{lastWrite ? `最近写入 ${formatTime(lastWrite.date)} · ${lastWrite.action}` : '检查完成，无需写入'}</small></> : '暂无检查记录'}</td><td>{money(item.aws)}</td><td>{money(item.synced)}</td><td>{difference === null ? '—' : `${difference > 0 ? '+' : ''}${money(difference)}`}</td><td className={styles.statusCell}><span data-status={item.status} title={item.suggestion}>{secondary && item.customerViewVerified && isSynced(item) ? '已同步至二级账单组' : statusText[item.status] ?? item.suggestion}</span>{hasSecondary(account, item, visibleSnapshot?.months[recentPeriod]) && <span className={styles.secondaryBadge} title="该账期已通过原价账单组核对；写入情况以状态为准">二级已开启</span>}</td></tr>; })}</tbody></table></div>
           </main>
         </div>
         {confirm && <div className={styles.confirmLayer}><section className={styles.confirm}><span>CONFIRM ACTION</span><h3>{confirm === 'delete' ? '删除账单项' : '同步 Support 费用'}</h3><p>{busy ? '正在读取 AWS 数据并修正账单周期，请不要关闭页面。' : `将处理 ${selected.length} 个成员账号。系统会重新读取 AWS 数据，通过安全校验后才会写入。`}</p><div><button disabled={busy} onClick={() => setConfirm(null)}>取消</button><button className={styles.primary} disabled={busy} onClick={() => void perform()}>{busy ? '处理中...' : '确认执行'}</button></div></section></div>}

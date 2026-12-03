@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createPmaDiscovery, dailySupportSyncNotificationContent, scanCma, supportSyncNotificationContents, writeSync } from "../lambda/support-billing.mjs";
+import { createPmaDiscovery, dailySupportSyncNotificationContent, scanCma, supportSyncNotificationContents, syncScheduledPeriodsAction, writeSync } from "../lambda/support-billing.mjs";
+import { secondaryMembershipIndex, verifiedSecondaryMembers } from "../lambda/support-secondary-status.mjs";
 
 const pmaId = "111111111111";
 const cmaId = "222222222222";
@@ -20,8 +21,10 @@ const association = { AccountId: member, BillingGroupArn: groupArn };
 const healthStatus = { statusCode: "HEALTHY" };
 const row = (accountId, amount, service) => ({ Keys: [accountId, ...(service ? [service] : [])], Metrics: { UnblendedCost: { Amount: String(amount), Unit: "USD" } } });
 const usage = (...groups) => ({ ResultsByTime: [{ Groups: groups }] });
+const accessDenied = () => Object.assign(new Error("Denied"), { name: "AccessDeniedException" });
+const outage = () => Object.assign(new Error("Unavailable"), { name: "InternalServerException" });
 
-function fixtures({ groups = [group], items = [], usageGroups = [row(member, 300, "Amazon Simple Storage Service")], upstream = [], versions = [], upstreamViews, blockedGroupRead } = {}) {
+function fixtures({ groups = [group], items = [], usageGroups = [row(member, 300, "Amazon Simple Storage Service")], upstream = [], versions = [], upstreamViews, blockedGroupRead, viewError, writeError } = {}) {
   const calls = [];
   const aws = (name, responses) => ({ send: async (command) => {
     const operation = command.constructor.name;
@@ -32,15 +35,15 @@ function fixtures({ groups = [group], items = [], usageGroups = [row(member, 300
   } });
   const clients = {
     conductor: aws("cma", {
-      ListBillingGroupsCommand: blockedGroupRead ? Object.assign(new Error("Denied"), { name: "AccessDeniedException" }) : { BillingGroups: groups },
+      ListBillingGroupsCommand: blockedGroupRead ? accessDenied() : { BillingGroups: groups },
       ListAccountAssociationsCommand: { LinkedAccounts: [association, { AccountId: otherMember, BillingGroupArn: "other-group" }] },
       ListCustomLineItemsCommand: { CustomLineItems: items },
       ListCustomLineItemVersionsCommand: { CustomLineItemVersions: versions },
-      CreateCustomLineItemCommand: { Arn: itemArn },
+      CreateCustomLineItemCommand: writeError || { Arn: itemArn },
       UpdateCustomLineItemCommand: {},
     }),
     billing: aws("cma", { ListBillingViewsCommand: { billingViews: [{ arn: `arn:aws:billing::${cmaId}:billingview/test`, name: "yuanjia", healthStatus }] } }),
-    cost: aws("customer", { GetCostAndUsageCommand: usage(...usageGroups) }),
+    cost: aws("customer", { GetCostAndUsageCommand: viewError || usage(...usageGroups) }),
   };
   const view = { arn: `arn:aws:billing::${pmaId}:billingview/transfer`, sourceAccountId: cmaId, healthStatus };
   const parentClients = {
@@ -94,8 +97,64 @@ test("denied CMA billing permissions don't reach upstream scans or writes", asyn
   const fixture = fixtures({ blockedGroupRead: true });
   const scanned = await scan(fixture);
   assert.deepEqual(scanned.accounts, []);
-  assert.match(scanned.diagnostics.groupStatus.current, /缺少 CMA 账单读取权限/);
+  assert.match(scanned.diagnostics.groupStatus.current, /仅一级/);
+  assert.equal(scanned.diagnostics.secondaryAccessSkipped.current, true);
+  assert.equal(scanned.diagnostics.viewWarnings.length, 0);
   assert.deepEqual(fixture.calls.map((call) => call.operation), ["ListBillingGroupsCommand"]);
+});
+
+test("scheduled CMA role denial is saved as a normal skip; bridge failures still throw", async () => {
+  const status = [];
+  const result = await syncScheduledPeriodsAction(payer, ["current", "previous"], undefined,
+    async (_payer, snapshot, outcome) => status.push({ snapshot, outcome }),
+    async () => { throw Object.assign(accessDenied(), { targetRoleArn: `arn:aws:iam::${cmaId}:role/TontianOrganizationAutomationRole` }); });
+  assert.equal(result.skipped, true);
+  assert.equal(result.summary.failed, 0);
+  assert.deepEqual(result.changes, []);
+  assert.equal(status[0].outcome, "secondary_skipped");
+  assert.deepEqual(status[0].snapshot.diagnostics.secondaryAccessSkipped, { current: true, previous: true });
+  await assert.rejects(syncScheduledPeriodsAction(payer, ["current"], undefined,
+    async () => assert.fail("Should not persist a role failure as a skip"), async () => { throw accessDenied(); }), /Denied/);
+});
+
+test("a denied CMA customer view skips quietly, but a real cost query outage is reported", async () => {
+  for (const denied of [true, false]) {
+    const fixture = fixtures({ upstream: [row(member, 29)], viewError: denied ? accessDenied() : outage() });
+    const scanned = await scan(fixture);
+    assert.equal(scanned.accounts[0].current.status, denied ? "secondary_skipped" : "data_pending");
+    assert.equal(scanned.diagnostics.viewWarnings.length, denied ? 0 : 1);
+    assert.equal((await write(fixture, scanned)).summary.created, 0);
+  }
+});
+
+test("CMA write access denial never generates a fee change or a failure; a real write error still fails", async () => {
+  for (const denied of [true, false]) {
+    const fixture = fixtures({ upstream: [row(member, 29)], writeError: denied ? accessDenied() : outage() });
+    const scanned = await scan(fixture);
+    const { summary, snapshot } = await write(fixture, scanned);
+    assert.equal(summary.created, 0);
+    assert.equal(summary.failed, denied ? 0 : 1);
+    assert.equal(summary.skipped, denied ? 1 : 0);
+    assert.equal(snapshot.accounts[0].current.status, denied ? "secondary_skipped" : "query_error");
+    assert.equal(snapshot.accounts[0].current.synced, null);
+    assert.deepEqual(verifiedSecondaryMembers(cmaId, snapshot), []);
+    const [notification] = supportSyncNotificationContents(payer, snapshot, "current", null, true, summary, new Map([[member, { status: "create", synced: null }]]));
+    assert.equal(notification.includes("对账失败"), !denied);
+    if (denied) assert.doesNotMatch(notification, /Test customer/);
+  }
+});
+
+test("secondary markers use the matching PMA, customer, CMA and month, not amounts alone", async () => {
+  const fixture = fixtures({ upstream: [row(member, 29)] });
+  const scanned = await scan(fixture);
+  const snapshot = { ...scanned, months: { current: "2026-12", previous: "2026-11" } };
+  const markers = verifiedSecondaryMembers(cmaId, snapshot);
+  assert.deepEqual(markers, [{ cmaId, parentPmaId: pmaId, memberId: member, month: "2026-12" }]);
+  const lookup = secondaryMembershipIndex(markers);
+  assert.equal(lookup.get(`${pmaId}:${member}:2026-12`), cmaId);
+  assert.equal(lookup.get(`${pmaId}:${member}:2026-11`), undefined);
+  assert.equal(lookup.get(`${pmaId}:${otherMember}:2026-12`), undefined);
+  assert.equal(secondaryMembershipIndex([...markers, { ...markers[0], cmaId: "888888888888" }]).get(`${pmaId}:${member}:2026-12`), null);
 });
 
 test("multiple PMAs reporting the same CMA, or an unreadable inventory, block discovery", async () => {

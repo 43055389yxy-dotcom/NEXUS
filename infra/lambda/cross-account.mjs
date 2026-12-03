@@ -73,6 +73,9 @@ export async function assumeManagedRole({ roleArn, sessionName, durationSeconds 
     RoleArn: roleArn,
     RoleSessionName: sessionName,
     DurationSeconds: Math.min(durationSeconds, bridgeRoleArn ? 3600 : durationSeconds),
-  }));
+  })).catch((error) => {
+    if (error instanceof Error) error.targetRoleArn = roleArn;
+    throw error;
+  });
   return credentials(target.Credentials, "无法取得目标账号临时权限");
 }

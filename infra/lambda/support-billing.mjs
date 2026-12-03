@@ -6,6 +6,7 @@ import { ListAccountsCommand, OrganizationsClient } from "@aws-sdk/client-organi
 import { GetSecretValueCommand, SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { assumeManagedRole, verifyManagedRoleAccess } from "./cross-account.mjs";
+import { verifiedSecondaryMembers } from "./support-secondary-status.mjs";
 
 const dynamodb = new DynamoDBClient({ maxAttempts: 6 });
 const accountsTable = process.env.ACCOUNTS_TABLE;
@@ -35,8 +36,13 @@ function transientCostError(error) {
     || message.includes("throttl");
 }
 function billingAccessDenied(error) {
-  const name = String(error?.name || error?.Code || "");
-  return /^(AccessDenied|Unauthorized|Forbidden)(Exception|Operation)?$/i.test(name) || error?.$metadata?.httpStatusCode === 403;
+  return [error?.name, error?.code, error?.Code].some((value) => /^(AccessDenied|Unauthorized|Forbidden)(Exception|Operation)?$/i.test(value || ""));
+}
+const secondaryAccessMessage = "缺少二级账单权限，仅一级对账";
+function markSecondaryAccessSkipped(diagnostics, periodKey, item) {
+  (diagnostics.secondaryAccessSkipped ||= {})[periodKey] = true;
+  (diagnostics.groupStatus ||= {})[periodKey] = secondaryAccessMessage;
+  if (item) Object.assign(item, { status: "secondary_skipped", suggestion: secondaryAccessMessage, customerViewVerified: false });
 }
 async function sendCostRequest(client, command, attempts = 3) {
   let lastError;
@@ -116,7 +122,9 @@ function payerFromItem(item, groupName) {
 }
 
 function publicPayer(payer) {
-  return { accountId: payer.accountId, remark: payer.remark, groupName: payer.groupName, architecture: payer.architecture, autoSyncOverrides: payer.autoSyncOverrides, lastScanAt: payer.lastScanAt, lastStatus: payer.lastStatus, lastMessage: payer.lastMessage, accountCount: payer.accountCount, pendingCount: payer.pendingCount, blockedCount: payer.blockedCount };
+  return { accountId: payer.accountId, remark: payer.remark, groupName: payer.groupName, architecture: payer.architecture, autoSyncOverrides: payer.autoSyncOverrides, lastScanAt: payer.lastScanAt, lastStatus: payer.lastStatus, lastMessage: payer.lastMessage, accountCount: payer.accountCount, pendingCount: payer.pendingCount, blockedCount: payer.blockedCount,
+    ...(payer.architecture === "cma" && payer.lastStatus !== "failed" ? { secondaryMembers: verifiedSecondaryMembers(payer.accountId, payer.snapshot) } : {}),
+  };
 }
 
 function normalizeAutoSyncOverrides(value) {
@@ -159,6 +167,20 @@ async function clientsFor(payer) {
     cost: new CostExplorerClient({ region: "us-east-1", credentials, maxAttempts: 5 }),
     organizations: new OrganizationsClient({ region: "us-east-1", credentials, maxAttempts: 5 }),
   };
+}
+
+export async function openBillingClients(payer, open = clientsFor) {
+  try { return await open(payer); }
+  catch (error) {
+    if (payer.architecture === "cma" && error?.targetRoleArn === `arn:aws:iam::${payer.accountId}:role/${automationRole}` && billingAccessDenied(error)) return null;
+    throw error;
+  }
+}
+
+function skippedSecondaryScan(periods) {
+  const diagnostics = { scannedAccounts: 0, viewWarnings: [], accountDiscoveryRefreshed: false };
+  for (const period of periods) markSecondaryAccessSkipped(diagnostics, period.key);
+  return { accounts: [], diagnostics };
 }
 
 function chinaDateParts(date = new Date()) {
@@ -238,8 +260,8 @@ async function scanHistoricalAction(payer, month, persist = saveHistoricalSnapsh
   const key = `${payer.accountId}:${payer.architecture}:${month}`;
   if (historyScans.has(key)) return historyScans.get(key);
   const task = Promise.resolve().then(async () => {
-    const clients = await clientsFor(payer);
-    const result = await collectBilling(payer, clients, [definition]);
+    const clients = await openBillingClients(payer);
+    const result = clients ? await collectBilling(payer, clients, [definition]) : skippedSecondaryScan([definition]);
     for (const account of result.accounts) {
       account.current = blankPeriod();
       account.previous = blankPeriod();
@@ -391,6 +413,7 @@ async function scanPma(payer, clients, periods, discovery) {
       const aws = failed ? null : relevant.reduce((sum, result) => sum + Number(result.support[accountId] || 0), 0);
       const candidates = items[period.key].filter((item) => cliCandidate(item, accountId, period.billingPeriod));
       account[period.key] = periodItem(accountId, aws, candidates, items[period.key], period.billingPeriod, failed, mappingError, group?.Arn || null, true);
+      if (!failed && !mappingError) account[period.key].sourceCmaAccountId = relevantIds[0];
     }
     accounts.push(account);
   }
@@ -547,7 +570,8 @@ async function customerViewCosts(client, period, viewArn, ids) {
 export async function scanCma(payer, clients, periods, discovery) {
   const accounts = new Map();
   const viewWarnings = [];
-  const groupStatus = {};
+  const diagnostics = { groupStatus: {}, viewWarnings };
+  const { groupStatus } = diagnostics;
   let localDiscovery;
   const warn = (period, error) => viewWarnings.push({ period: period.key, sourceAccountId: payer.accountId, viewName: payer.remark, error });
   const holding = (item, state, suggestion) => Object.assign(item, { status: state, suggestion });
@@ -559,7 +583,7 @@ export async function scanCma(payer, clients, periods, discovery) {
       groups = (await listBillingGroups(clients.conductor, billingPeriod)).filter((entry) => isOriginalPriceName(entry.Name));
     } catch (error) {
       if (!billingAccessDenied(error)) throw error;
-      groupStatus[period.key] = "缺少 CMA 账单读取权限，已跳过";
+      markSecondaryAccessSkipped(diagnostics, period.key);
       continue;
     }
     if (!groups.length) {
@@ -578,7 +602,7 @@ export async function scanCma(payer, clients, periods, discovery) {
       if (members.length) cli = await listCustomLineItems(clients.conductor, billingPeriod);
     } catch (error) {
       if (!billingAccessDenied(error)) throw error;
-      groupStatus[period.key] = "缺少 CMA 账单读取权限，已跳过";
+      markSecondaryAccessSkipped(diagnostics, period.key);
       continue;
     }
     const ids = [...new Set(members.filter((member) => member.BillingGroupArn === group.Arn && /^\d{12}$/.test(member.AccountId) && member.AccountId !== payer.accountId).map((member) => member.AccountId))];
@@ -608,7 +632,10 @@ export async function scanCma(payer, clients, periods, discovery) {
         && (!entry.CurrencyCode || entry.CurrencyCode === "USD"));
       const item = periodItem(id, aws, existing, local, billingPeriod, aws === null, false, group.Arn, true);
       item.billingGroupName = group.Name;
-      if (parent) item.parentPmaName = parent.remark || parent.accountId;
+      if (parent) {
+        item.parentPmaName = parent.remark || parent.accountId;
+        item.parentPmaAccountId = parent.accountId;
+      }
       account[period.key] = item;
       if (local.length !== existing.length || existing.length > 1) {
         holding(item, "duplicate_cli", "已有其他自定义账单项或跨月项，未自动写入");
@@ -626,6 +653,10 @@ export async function scanCma(payer, clients, periods, discovery) {
       if (views.length !== 1) throw new Error("找不到唯一可用的「原价」客户账单视图");
       visible = await customerViewCosts(clients.cost, period, views[0].arn, check.map(({ id }) => id));
     } catch (error) {
+      if (billingAccessDenied(error)) {
+        for (const { item } of check) markSecondaryAccessSkipped(diagnostics, period.key, item);
+        continue;
+      }
       warn(period, `无法核对客户账单：${error.message || error}`);
     }
     for (const { id, item } of check) {
@@ -643,8 +674,8 @@ export async function scanCma(payer, clients, periods, discovery) {
   return {
     accounts: [...accounts.values()],
     diagnostics: {
-      groupStatus, scannedAccounts: accounts.size, viewWarnings,
-      accountDiscoveryRefreshed: !groupStatus[discoveryKey] || !viewWarnings.some((warning) => warning.period === discoveryKey),
+      ...diagnostics, scannedAccounts: accounts.size,
+      accountDiscoveryRefreshed: !diagnostics.secondaryAccessSkipped?.[discoveryKey] && (!groupStatus[discoveryKey] || !viewWarnings.some((warning) => warning.period === discoveryKey)),
       discoveryError: groupStatus[discoveryKey] || "",
     },
   };
@@ -658,7 +689,7 @@ async function collectBilling(payer, clients, periods, sharedCosts) {
 function blankPeriod() { return { aws: null, synced: null, status: "query_error", suggestion: "尚未扫描", billingGroupMember: false, billingGroupArn: null, customLineItemArn: null, customLineItemName: null, managedCustomLineItems: [] }; }
 async function scanWithClients(payer, clients, selected = ["current", "previous"], previous = payer.snapshot, sharedCosts) {
   const periods = periodDefinitions(selected);
-  const result = await collectBilling(payer, clients, periods, sharedCosts);
+  const result = clients ? await collectBilling(payer, clients, periods, sharedCosts) : skippedSecondaryScan(periods);
   const old = new Map((previous?.accounts || []).map((account) => [account.id, account]));
   const warnings = result.diagnostics?.viewWarnings || [];
   const affectedByWarning = (account) => payer.architecture !== "cma" && warnings.some((warning) => warning.sourceAccountId && (account?.sourceAccountId === warning.sourceAccountId || String(account?.cma || "").includes(warning.sourceAccountId)));
@@ -700,6 +731,7 @@ async function scanWithClients(payer, clients, selected = ["current", "previous"
 async function saveSnapshot(payer, snapshot, status, message, automatic = false) {
   const serialized = JSON.stringify(snapshot);
   if (Buffer.byteLength(serialized, "utf8") > 350000) fail("扫描结果过大，已停止保存，请拆分账单主体");
+  if (payer.architecture === "cma" && status === "success" && snapshot.diagnostics?.secondaryAccessSkipped?.current && !verifiedSecondaryMembers(payer.accountId, snapshot).some((member) => member.month === snapshot.months.current)) status = "secondary_skipped";
   const values = { ":snapshot": { S: serialized }, ":scan": { S: snapshot.lastScanAt }, ":status": { S: status }, ":message": { S: String(message || "").slice(0, 500) }, ":suppressions": { S: JSON.stringify([...payer.suppressions]) } };
   let expression = "SET supportBillingSnapshot=:snapshot, supportBillingLastScanAt=:scan, supportBillingLastStatus=:status, supportBillingLastMessage=:message, supportBillingSuppressions=:suppressions";
   if (automatic) { expression += ", supportBillingLastAutoSyncAt=:automatic"; values[":automatic"] = { S: new Date().toISOString() }; }
@@ -709,7 +741,7 @@ async function saveSnapshot(payer, snapshot, status, message, automatic = false)
     TableName: accountsTable, Key: { accountId: { S: payer.accountId } }, UpdateExpression: expression, ExpressionAttributeValues: values,
     ConditionExpression: sameRegistration ? "attribute_exists(accountId) AND createdAt = :registeredAt" : "attribute_exists(accountId)",
   }));
-  payer.snapshot = snapshot; payer.lastScanAt = snapshot.lastScanAt;
+  payer.snapshot = snapshot; payer.lastScanAt = snapshot.lastScanAt; payer.lastStatus = status; payer.lastMessage = message;
   return snapshot;
 }
 
@@ -890,7 +922,17 @@ export async function writeSync(payer, clients, snapshot, periodKey, targets, au
       }
       summary.syncedAmount = cents(summary.syncedAmount + amount);
       item.customLineItemName = name; item.synced = amount; item.status = "normal"; item.suggestion = "金额一致"; addHistory(account, automatic ? "自动同步" : action === "create" ? "创建" : "更新", amount);
-    } catch (error) { summary.failed += 1; item.status = "query_error"; item.suggestion = `同步失败：${error?.message || error}`; }
+    } catch (error) {
+      if (payer.architecture === "cma" && billingAccessDenied(error)) {
+        markSecondaryAccessSkipped(snapshot.diagnostics ||= {}, periodKey, item);
+        summary.skipped += 1;
+      } else {
+        summary.failed += 1; item.status = "query_error"; item.suggestion = `同步失败：${error?.message || error}`;
+      }
+    }
+  }
+  if (snapshot.diagnostics?.secondaryAccessSkipped?.[periodKey] && verifiedSecondaryMembers(payer.accountId, snapshot).some((member) => member.month === period)) {
+    snapshot.diagnostics.groupStatus[periodKey] = "部分二级账单项权限不足，已跳过";
   }
   const warningCount = supportWarningCount(payer, snapshot);
   const message = snapshot.diagnostics?.groupStatus?.[periodKey] || `创建 ${summary.created}，更新 ${summary.updated}，修正 ${summary.repaired}，失败 ${summary.failed}${warningCount ? `，${warningCount} 个账单视图本次跳过` : ""}`;
@@ -899,7 +941,7 @@ export async function writeSync(payer, clients, snapshot, periodKey, targets, au
 }
 
 async function scanAction(payer, persist = saveSnapshot) {
-  const clients = await clientsFor(payer);
+  const clients = await openBillingClients(payer);
   const snapshot = await scanWithClients(payer, clients);
   const warningCount = supportWarningCount(payer, snapshot);
   await persist(payer, snapshot, warningCount ? "partial" : "success", snapshot.diagnostics?.groupStatus?.current || (warningCount ? `${warningCount} 个账单视图本次跳过` : `扫描 ${snapshot.accounts.length} 个账号`));
@@ -1003,7 +1045,7 @@ function supportSyncChanges(payer, snapshot, periodKey, targets, beforeSync) {
   return snapshot.accounts.filter((account) => !targets || targets.has(account.id)).flatMap((account) => {
     const before = beforeSync.get(account.id);
     const after = account[periodKey];
-    if (!before || (before.synced === after.synced && !["create", "update", "period_range_error"].includes(before.status))) return [];
+    if (!before || after.status === "secondary_skipped" || (before.synced === after.synced && !["create", "update", "period_range_error"].includes(before.status))) return [];
     const previousAmount = before.synced === null ? "未创建" : moneyString(before.synced);
     const confirmedAmount = after.synced ?? (after.aws === 0 ? 0 : null);
     const nextAmount = after.status === "normal" && confirmedAmount !== null ? moneyString(confirmedAmount) : "未完成";
@@ -1142,7 +1184,7 @@ export async function sendSupportBillingNotificationHealthcheck() {
 }
 
 async function syncAction(payer, periodKey, targets, automatic = false, persist = saveSnapshot, notify = true, sharedCosts) {
-  const clients = await clientsFor(payer);
+  const clients = await openBillingClients(payer);
   const previousSnapshot = payer.snapshot;
   const scanPeriods = payer.architecture === "cma" ? [periodKey] : automatic ? ["current"] : ["current", "previous"];
   let snapshot = await scanWithClients(payer, clients, scanPeriods, payer.snapshot, sharedCosts);
@@ -1156,23 +1198,16 @@ async function syncAction(payer, periodKey, targets, automatic = false, persist 
   result.summary.pending = pendingSupportCount(result.snapshot, periodKey);
   result.summary.synced = changes.length;
   const scan = supportScanDiagnostics(result.snapshot, previousSnapshot);
-  if (notify) {
+  const permissionSkipOnly = result.snapshot.diagnostics?.secondaryAccessSkipped?.[periodKey] && !result.summary.failed && !changes.length && !warnings.length;
+  if (notify && !permissionSkipOnly) {
     try { await sendSupportSyncNotification(payer, result.snapshot, periodKey, writeTargets, automatic, result.summary, beforeSync); }
     catch (error) { console.error("Support billing WeCom notification failed", error); }
   }
   return { ...result, changes, warnings, scan };
 }
 
-async function syncScheduledPeriodsAction(payer, periodKeys, sharedCosts) {
-  let clients;
-  try { clients = await clientsFor(payer); }
-  catch (error) {
-    if (payer.architecture === "cma" && billingAccessDenied(error)) {
-      await markFailure(payer, "CMA 尚未授予二级账单权限，本次跳过");
-      return { skipped: true, skipReason: "cma-role-not-authorized" };
-    }
-    throw error;
-  }
+export async function syncScheduledPeriodsAction(payer, periodKeys, sharedCosts, persist = saveSnapshot, open = clientsFor) {
+  const clients = await openBillingClients(payer, open);
   const previousSnapshot = payer.snapshot;
   let snapshot = await scanWithClients(payer, clients, periodKeys, previousSnapshot, sharedCosts);
   const writeTargets = new Set(snapshot.accounts.filter((account) => accountAutoSyncEnabled(payer, account.id)).map((account) => account.id));
@@ -1196,8 +1231,12 @@ async function syncScheduledPeriodsAction(payer, periodKeys, sharedCosts) {
   const warnings = supportDataWarnings(payer, snapshot);
   const warningCount = supportWarningCount(payer, snapshot);
   const message = snapshot.diagnostics?.groupStatus?.current || `创建 ${summary.created}，更新 ${summary.updated}，修正 ${summary.repaired}，失败 ${summary.failed}${warningCount ? `，${warningCount} 个账单视图本次跳过` : ""}`;
-  await saveSnapshot(payer, snapshot, summary.failed || warnings.length ? "partial" : "success", message, true);
-  return { summary, snapshot, changes, warnings, scan: supportScanDiagnostics(snapshot, previousSnapshot) };
+  const skipped = payer.architecture === "cma" && periodKeys.every((key) => snapshot.diagnostics?.secondaryAccessSkipped?.[key])
+    && !summary.failed && !warnings.length && !changes.length;
+  await persist(payer, snapshot, summary.failed || warnings.length ? "partial" : skipped ? "secondary_skipped" : "success", message, true);
+  return { summary, snapshot, changes, warnings, scan: supportScanDiagnostics(snapshot, previousSnapshot),
+    ...(skipped ? { skipped: true, skipReason: "secondary-access-unavailable" } : {}),
+  };
 }
 
 async function deleteAction(payer, periodKey, targets, persist = saveSnapshot) {
@@ -1239,7 +1278,9 @@ async function deleteAction(payer, periodKey, targets, persist = saveSnapshot) {
 export function isSupportBillingScheduledEvent(event) { return event?.task === "support-billing"; }
 
 export async function preflightSupportBillingAccess() {
-  return verifyManagedRoleAccess({ accounts: await listPayers(), roleName: automationRole, sessionPrefix: "nexus-support-check" });
+  // A CMA may intentionally have no second-level access. The normal scan checks
+  // it separately; only the required primary payers belong in this healthcheck.
+  return verifyManagedRoleAccess({ accounts: (await listPayers()).filter((payer) => payer.architecture !== "cma"), roleName: automationRole, sessionPrefix: "nexus-support-check" });
 }
 
 export async function runScheduledSupportBilling({ now = new Date() } = {}) {
