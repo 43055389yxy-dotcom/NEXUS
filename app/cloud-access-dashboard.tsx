@@ -15,7 +15,7 @@ type AccountType = 'pma' | 'cma' | 'apn' | '';
 type AccountRecord = { accountId: string; remark?: string; name?: string; region: string; groupId?: string; accountType?: AccountType; billingAccessConfirmedAt?: string; billingAccessReminderRequired?: boolean };
 type GroupRecord = { groupId: string; name: string };
 type ManagedAccount = CloudAccount & { groupId: string; accountType: AccountType; billingAccessConfirmedAt: string; billingAccessReminderRequired: boolean };
-type NewAccount = { remark: string; accountId: string; region: string; groupId: string; accountType: AccountType };
+type NewAccount = { remark: string; accountId: string; region: string; groupId: string; accountType: AccountType; supportBillingParentPmaId?: string };
 type PermissionUser = { userId: string; userName: string; role: string; groupIds: string[]; configured?: boolean };
 type ApnQuickLink = { id: string; name: string; url: string };
 
@@ -75,6 +75,7 @@ export function CloudAccessDashboard({ userName, userRole }: { userName: string;
   }, [activeMenu]);
   const [notice, setNotice] = useState('');
   const [newAccount, setNewAccount] = useState<NewAccount>({ remark: '', accountId: '', region: 'us-east-1', groupId: '', accountType: '' });
+  const [addingBillingAccount, setAddingBillingAccount] = useState(false);
   const [pmaAccountType, setPmaAccountType] = useState<'pma' | 'cma'>('cma');
   const [cmaSection, setCmaSection] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
@@ -280,6 +281,22 @@ export function CloudAccessDashboard({ userName, userRole }: { userName: string;
   }, [groups, loading, orderedGroups]);
 
   const provisionCommand = useMemo(() => buildProvisionCommand(newAccount.accountType), [newAccount.accountType]);
+  const linkingExistingBillingCma = addingBillingAccount && newAccount.accountType === 'cma'
+    && accounts.some((account) => account.id === newAccount.accountId && account.accountType === 'cma' && account.groupId === newAccount.groupId);
+
+  function openBillingAccountForm(accountType: 'pma' | 'cma', parentId = '') {
+    const group = groups.find((item) => item.name === 'PMA');
+    if (!isAdmin || !group) {
+      setNotice('请先确认有权管理 PMA 分组');
+      return;
+    }
+    setAddingBillingAccount(true);
+    setNewAccount({
+      remark: '', accountId: '', region: 'us-east-1', groupId: group.groupId,
+      accountType, supportBillingParentPmaId: parentId,
+    });
+    setShowAdd(true);
+  }
 
   async function copyText(value: string, key: string) {
     await navigator.clipboard.writeText(value);
@@ -313,25 +330,35 @@ export function CloudAccessDashboard({ userName, userRole }: { userName: string;
     const remark = newAccount.remark.trim();
     const accountId = newAccount.accountId.trim();
     const selectedGroupName = groups.find((group) => group.groupId === newAccount.groupId)?.name;
-    if (!remark || !/^\d{12}$/.test(accountId)) { setNotice('请检查备注和代付账号 ID'); return; }
+    const registered = accounts.find((account) => account.id === accountId);
+    const linkingCma = addingBillingAccount && newAccount.accountType === 'cma'
+      && registered?.accountType === 'cma' && registered.groupId === newAccount.groupId;
+    if ((!remark && !linkingCma) || !/^\d{12}$/.test(accountId)) { setNotice('请检查备注和账号 ID'); return; }
     if (selectedGroupName === 'PMA' && !newAccount.accountType) { setNotice('请选择 PMA 或 CMA 账号类型'); return; }
-    if (accounts.some((account) => account.id === accountId)) { setNotice('该账号已经存在'); return; }
+    if (addingBillingAccount && newAccount.accountType === 'cma' && !newAccount.supportBillingParentPmaId) {
+      setNotice('请选择上级 PMA'); return;
+    }
+    if (registered && !linkingCma) { setNotice('该账号已经存在'); return; }
     setSaving(true);
     try {
-      const response = await fetch('/api/accounts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...newAccount, remark, accountId }) });
+      const body = linkingCma
+        ? { accountId, supportBillingParentPmaId: newAccount.supportBillingParentPmaId }
+        : { ...newAccount, remark, accountId };
+      const response = await fetch('/api/accounts', { method: linkingCma ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const payload = await response.json() as { account?: AccountRecord; error?: string };
       if (!response.ok || !payload.account) throw new Error(payload.error ?? '保存失败');
       const addedAccount = toManagedAccount(payload.account as AccountRecord);
-      setAccounts((current) => [...current, addedAccount]);
+      setAccounts((current) => linkingCma ? current.map((account) => account.id === accountId ? addedAccount : account) : [...current, addedAccount]);
       setShowAdd(false);
-      if (selectedGroupName === 'APN') setNotice(`${remark} 已添加，请执行已复制的 APN 接入命令`);
+      if (linkingCma) { setNotice(`${addedAccount.name} 已关联上级 PMA，可在 Support 对账里扫描原价组`); }
+      else if (selectedGroupName === 'APN') setNotice(`${remark} 已添加，请执行已复制的 APN 接入命令`);
       else {
         promptedBillingAccess.current.add(accountId);
         setBillingGuideAccount({ id: accountId, name: remark });
       }
       setNewAccount({ remark: '', accountId: '', region: 'us-east-1', groupId: selectedGroup !== 'ungrouped' ? selectedGroup : '', accountType: selectedGroupName === 'APN' ? 'apn' : '' });
-      if (selectedGroupName === '老代付组' || (selectedGroupName === 'PMA' && newAccount.accountType === 'cma')) await ouAutomationRef.current?.initializeAccount(accountId);
-      else setNotice(`${remark} 已添加`);
+      if (!addingBillingAccount && (selectedGroupName === '老代付组' || (selectedGroupName === 'PMA' && newAccount.accountType === 'cma'))) await ouAutomationRef.current?.initializeAccount(accountId);
+      else if (!linkingCma && selectedGroupName !== 'APN') setNotice(`${remark} 已添加`);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : '保存失败');
     } finally { setSaving(false); }
@@ -435,7 +462,7 @@ export function CloudAccessDashboard({ userName, userRole }: { userName: string;
       <header className="console-header">
         <a className="console-brand" href="#top"><span>N</span><strong>NEXUS</strong><small>AWS 账号管理</small></a>
         <div className="header-search"><span>⌕</span><input ref={searchRef} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索名称、账号 ID、区域" /><kbd>/</kbd></div>
-        <div className="header-actions"><SupportBillingPanel onNotice={setNotice} /><OuAutomationPanel ref={ouAutomationRef} onNotice={setNotice} /><button type="button" className="permission-button" onClick={() => window.location.assign('/credit-monitor')}>代金券监控</button><button type="button" className="permission-button" onClick={() => window.location.assign('/apn-monitor')}>APN 监控</button>{isAdmin && <button className="permission-button" onClick={() => void openPermissions()}>权限设置</button>}<button className="add-button" onClick={() => setShowAdd(true)}><span>+</span> 添加账号</button></div>
+        <div className="header-actions"><SupportBillingPanel onNotice={setNotice} onAddAccount={isAdmin ? openBillingAccountForm : undefined} /><OuAutomationPanel ref={ouAutomationRef} onNotice={setNotice} /><button type="button" className="permission-button" onClick={() => window.location.assign('/credit-monitor')}>代金券监控</button><button type="button" className="permission-button" onClick={() => window.location.assign('/apn-monitor')}>APN 监控</button>{isAdmin && <button className="permission-button" onClick={() => void openPermissions()}>权限设置</button>}<button className="add-button" onClick={() => { setAddingBillingAccount(false); setNewAccount((current) => ({ ...current, supportBillingParentPmaId: undefined })); setShowAdd(true); }}><span>+</span> 添加账号</button></div>
       </header>
 
       <div className="platform-layout" id="top">
@@ -496,18 +523,19 @@ export function CloudAccessDashboard({ userName, userRole }: { userName: string;
         <div className="dialog-layer" onMouseDown={(event) => event.target === event.currentTarget && setShowAdd(false)}>
           <section className="account-dialog" role="dialog" aria-modal="true">
             <button className="dialog-close" onClick={() => setShowAdd(false)}>×</button>
-            <div className="dialog-title"><h2>添加账号</h2><p>{groups.find((group) => group.groupId === newAccount.groupId)?.name === 'APN' ? 'APN 账号无需加入 AWS Organizations' : 'CloudShell 命令适用于代付管理账号'}</p></div>
+            <div className="dialog-title"><h2>{addingBillingAccount ? "添加对账账号" : "添加账号"}</h2><p>{addingBillingAccount ? '通过 AWS 角色接入，不用填写 AK/SK' : groups.find((group) => group.groupId === newAccount.groupId)?.name === 'APN' ? 'APN 账号无需加入 AWS Organizations' : 'CloudShell 命令适用于代付管理账号'}</p></div>
             <form onSubmit={(event) => void addAccount(event)}>
               <div className="dialog-grid">
                 <div className="account-form">
-                  <label><span>备注</span><input autoFocus value={newAccount.remark} onChange={(event) => setNewAccount((current) => ({ ...current, remark: event.target.value }))} placeholder="例如：上海 PMA 主账号" maxLength={100} /></label>
+                  <label><span>备注</span><input autoFocus value={newAccount.remark} onChange={(event) => setNewAccount((current) => ({ ...current, remark: event.target.value }))} placeholder={linkingExistingBillingCma ? "沿用已登记的备注" : newAccount.accountType === 'cma' ? "例如：C6" : "例如：上海 PMA 主账号"} disabled={linkingExistingBillingCma} maxLength={100} /></label>
                   <label><span>代付账号 ID</span><input value={newAccount.accountId} onChange={(event) => setNewAccount((current) => ({ ...current, accountId: event.target.value.replace(/\D/g, '').slice(0, 12) }))} placeholder="12 位账号 ID" inputMode="numeric" /></label>
-                  <label><span>分组</span><select value={newAccount.groupId} onChange={(event) => { const groupId = event.target.value; const selectedName = groups.find((group) => group.groupId === groupId)?.name; const accountType: AccountType = selectedName === 'PMA' ? (newAccount.accountType === 'cma' ? 'cma' : 'pma') : selectedName === 'APN' ? 'apn' : ''; setNewAccount((current) => ({ ...current, groupId, accountType })); }}><option value="">未分组</option>{groups.map((group) => <option key={group.groupId} value={group.groupId}>{group.name}</option>)}</select></label>
-                  {groups.find((group) => group.groupId === newAccount.groupId)?.name === 'PMA' && <label><span>账号类型</span><select value={newAccount.accountType} onChange={(event) => setNewAccount((current) => ({ ...current, accountType: event.target.value as AccountType }))}><option value="pma">PMA账号</option><option value="cma">CMA账号</option></select></label>}
+                  <label><span>分组</span><select value={newAccount.groupId} disabled={addingBillingAccount} onChange={(event) => { const groupId = event.target.value; const selectedName = groups.find((group) => group.groupId === groupId)?.name; const accountType: AccountType = selectedName === 'PMA' ? (newAccount.accountType === 'cma' ? 'cma' : 'pma') : selectedName === 'APN' ? 'apn' : ''; setNewAccount((current) => ({ ...current, groupId, accountType })); }}><option value="">未分组</option>{groups.map((group) => <option key={group.groupId} value={group.groupId}>{group.name}</option>)}</select></label>
+                  {groups.find((group) => group.groupId === newAccount.groupId)?.name === 'PMA' && <label><span>账号类型</span><select value={newAccount.accountType} onChange={(event) => setNewAccount((current) => ({ ...current, accountType: event.target.value as AccountType, supportBillingParentPmaId: event.target.value === "cma" ? current.supportBillingParentPmaId : "" }))}><option value="pma">PMA账号</option><option value="cma">CMA账号</option></select></label>}
+                  {addingBillingAccount && newAccount.accountType === 'cma' && <label><span>上级 PMA</span><select required value={newAccount.supportBillingParentPmaId ?? ''} onChange={(event) => setNewAccount((current) => ({ ...current, supportBillingParentPmaId: event.target.value }))}><option value="">选择上级 PMA</option>{accounts.filter((account) => account.groupId === newAccount.groupId && account.accountType === 'pma').map((account) => <option key={account.id} value={account.id}>{account.name} · {account.id}</option>)}</select></label>}
                   <label><span>默认区域</span><select value={newAccount.region} onChange={(event) => setNewAccount((current) => ({ ...current, region: event.target.value }))}>{regions.map((item) => <option key={item}>{item}</option>)}</select></label>
                 </div>
                 <div className="command-panel ready">
-                  {groups.find((group) => group.groupId === newAccount.groupId)?.name === 'APN' ? <div className="billing-access-steps">
+                  {linkingExistingBillingCma ? <div className="billing-access-steps"><strong>关联已登记的 CMA</strong><p>沿用原有角色。关联后到 Support 对账里点「重新扫描」，检查原价组和账单权限。</p></div> : <>{groups.find((group) => group.groupId === newAccount.groupId)?.name === 'APN' ? <div className="billing-access-steps">
                     <strong>APN 账号接入</strong>
                     <ol>
                       <li><b>1</b><span>使用 Root 或 IAM 管理员登录 APN 账号</span></li>
@@ -523,10 +551,10 @@ export function CloudAccessDashboard({ userName, userRole }: { userName: string;
                     </ol>
                   </div>}
                   <div className="command-toolbar"><strong>{newAccount.accountType === 'apn' ? 'APN CloudShell 接入命令' : '固定 CloudShell 命令'}</strong><button type="button" onClick={() => void copyText(provisionCommand, 'command')}>{copied === 'command' ? '已复制' : '复制'}</button></div>
-                  <pre><code>{provisionCommand}</code></pre>
+                  <pre><code>{provisionCommand}</code></pre></>}
                 </div>
               </div>
-              <div className="dialog-actions"><button type="button" className="cancel" onClick={() => setShowAdd(false)}>取消</button><button className="save" disabled={saving || !/^\d{12}$/.test(newAccount.accountId) || !newAccount.remark.trim()}>{saving ? '保存中...' : '保存账号'}</button></div>
+              <div className="dialog-actions"><button type="button" className="cancel" onClick={() => setShowAdd(false)}>取消</button><button className="save" disabled={saving || !/^\d{12}$/.test(newAccount.accountId) || (!newAccount.remark.trim() && !linkingExistingBillingCma) || (addingBillingAccount && newAccount.accountType === 'cma' && !newAccount.supportBillingParentPmaId)}>{saving ? '保存中...' : linkingExistingBillingCma ? '关联到上级 PMA' : '保存账号'}</button></div>
             </form>
           </section>
         </div>
