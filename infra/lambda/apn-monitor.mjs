@@ -14,6 +14,8 @@ const WEBHOOK_URL = process.env.WECOM_APN_WEBHOOK_URL || process.env.WECOM_SUPPO
 const WEBHOOK_SECRET_ID = process.env.WECOM_APN_WEBHOOK_SECRET_ID || "";
 const db = new DynamoDBClient({ region: REGION });
 const secrets = new SecretsManagerClient({ region: REGION });
+const BENEFIT_WATCH_PREFIX = "WATCH_BENEFIT#";
+const BENEFIT_ID = /^benappl-[0-9a-z]{14}$/;
 let webhookUrlPromise;
 
 const DEFAULT_APN_QUICK_LINKS = [
@@ -250,7 +252,7 @@ async function collectResources(account) {
   return [...opportunities, ...applications, ...allocations, ...purchaseOrders];
 }
 
-async function collectWatchedResources(account, watchlist) {
+async function collectWatchedResources(account, watchlist, benefitWatchlist) {
   const { selling, benefits } = await partnerClients(account.accountId);
   const opportunityDetails = await mapLimited(watchlist, 5, async (opportunityId) => {
     const [detailResult, awsResult] = await Promise.allSettled([
@@ -282,38 +284,70 @@ async function collectWatchedResources(account, watchlist) {
     });
   });
 
-  const applicationMap = new Map();
+  const linkedApplications = [];
+  let hasLinkError = false;
   for (const opportunity of opportunityDetails) {
     if (!opportunity.detail?.Arn) continue;
-    const summaries = await listAll(benefits, ListBenefitApplicationsCommand, "BenefitApplicationSummaries", { AssociatedResourceArns: [opportunity.detail.Arn] });
-    for (const summary of summaries) if (summary.Id) applicationMap.set(summary.Id, { summary, opportunityId: opportunity.opportunityId });
+    try {
+      const summaries = await listAll(benefits, ListBenefitApplicationsCommand, "BenefitApplicationSummaries", { AssociatedResourceArns: [opportunity.detail.Arn] });
+      linkedApplications.push({ summaries, opportunityId: opportunity.opportunityId });
+    } catch (error) {
+      hasLinkError = true;
+      console.warn("APN monitor could not list applications for an opportunity", { opportunityId: opportunity.opportunityId, error: error.name });
+    }
   }
+  const { applications, benefitReadErrors } = await collectWatchedApplications(benefits, account.accountId, linkedApplications, benefitWatchlist);
+  return { resources: [...opportunities, ...applications], benefitReadErrors, hasLinkError };
+}
 
-  const applications = (await mapLimited([...applicationMap.values()], 5, async ({ summary, opportunityId }) => {
-    let detail = summary;
-    try { detail = await benefits.send(new GetBenefitApplicationCommand({ Catalog: "AWS", Identifier: summary.Id })); } catch {}
+export async function collectWatchedApplications(benefits, accountId, linkedApplications, benefitWatchlist) {
+  const applicationMap = new Map(benefitWatchlist.map((id) => [id, {}]));
+  const watched = new Set(benefitWatchlist);
+  for (const link of linkedApplications) {
+    for (const summary of link.summaries) {
+      if (summary.Id) applicationMap.set(summary.Id, { summary, opportunityId: link.opportunityId });
+    }
+  }
+  const benefitReadErrors = {};
+  const applications = await mapLimited([...applicationMap], 5, async ([id, { summary, opportunityId }]) => {
+    let detail;
+    try {
+      detail = await benefits.send(new GetBenefitApplicationCommand({ Catalog: "AWS", Identifier: id }));
+    } catch (error) {
+      if (watched.has(id)) {
+        const message = error.name === "ResourceNotFoundException" ? "未找到资金申请，请核对 ID"
+          : error.name === "AccessDeniedException" ? "APN 账号无权读取此申请"
+          : "AWS 暂未返回申请数据";
+        benefitReadErrors[id] = message;
+      }
+      if (!summary) return null;
+      detail = summary;
+    }
+    const associatedResources = detail.AssociatedResources || summary?.AssociatedResources || [];
+    const linkedId = opportunityId || relatedOpportunity(associatedResources);
+    const stage = detail.Stage || summary?.Stage || "";
+    const status = detail.Status || summary?.Status || "";
     return resource({
-      accountId: account.accountId, resourceType: "benefit_application", externalId: summary.Id,
-      title: detail.Name || summary.Name || summary.Id, businessType: businessType({ summary, detail }),
-      projectId: `opportunity:${opportunityId}`, status: detail.Status || summary.Status || "", stage: detail.Stage || summary.Stage || "",
+      accountId, resourceType: "benefit_application", externalId: id,
+      title: detail.Name || summary?.Name || id, businessType: businessType({ summary, detail }),
+      projectId: linkedId ? `opportunity:${linkedId}` : `benefit_application:${id}`, status, stage,
       sourceUrl: `https://console.aws.amazon.com/partnercentral/funding?region=${PARTNER_REGION}`,
       fields: {
-        status: detail.Status || summary.Status || "", stage: detail.Stage || summary.Stage || "",
+        status, stage,
         statusReason: detail.StatusReason || "", statusReasonCodes: detail.StatusReasonCodes || [],
-        opportunityId, updatedAt: iso(detail.UpdatedAt || summary.UpdatedAt),
+        opportunityId: linkedId, updatedAt: iso(detail.UpdatedAt || summary?.UpdatedAt),
       },
-      relations: detail.AssociatedResources || summary.AssociatedResources || [], raw: { summary, detail },
+      relations: associatedResources, raw: { summary, detail },
     });
-  })).filter(Boolean);
-
-  return [...opportunities, ...applications];
+  });
+  return { applications: applications.filter(Boolean), benefitReadErrors };
 }
 
 async function queryPartition(pk) {
   const items = [];
   let ExclusiveStartKey;
   do {
-    const result = await db.send(new QueryCommand({ TableName: MONITOR_TABLE, KeyConditionExpression: "pk = :pk", ExpressionAttributeValues: { ":pk": { S: pk } }, ExclusiveStartKey }));
+    const result = await db.send(new QueryCommand({ TableName: MONITOR_TABLE, KeyConditionExpression: "pk = :pk", ExpressionAttributeValues: { ":pk": { S: pk } }, ConsistentRead: pk === "CONFIG", ExclusiveStartKey }));
     items.push(...(result.Items || []));
     ExclusiveStartKey = result.LastEvaluatedKey;
   } while (ExclusiveStartKey);
@@ -324,9 +358,28 @@ async function loadRules() {
   return DEFAULT_MONITOR_RULES.map((rule) => ({ ...rule, enabled: true }));
 }
 
-async function loadWatchlist() {
-  const config = (await queryPartition("CONFIG")).find((item) => item.sk === "WATCHLIST");
+function readWatchlist(configItems) {
+  const config = configItems.find((item) => item.sk === "WATCHLIST");
   return parseJson(config?.watchlistJson, []).filter((value) => /^O\d{1,19}$/i.test(String(value))).map((value) => String(value).toUpperCase());
+}
+
+function readBenefitWatchlist(configItems) {
+  return configItems.filter((item) => item.sk.startsWith(BENEFIT_WATCH_PREFIX) && item.enabled === "yes")
+    .map((item) => item.sk.slice(BENEFIT_WATCH_PREFIX.length))
+    .filter((id) => BENEFIT_ID.test(id));
+}
+
+async function saveBenefitWatches(values, enabled) {
+  const ids = [...new Set((Array.isArray(values) ? values : []).map((value) => String(value).trim().toLowerCase()))];
+  if (!ids.length || ids.length > 100 || ids.some((id) => !BENEFIT_ID.test(id))) {
+    throw new Error("请输入正确的资金申请 ID（benappl- 开头），每次最多 100 个");
+  }
+  // Store each ID independently so edits for different applications cannot overwrite each other.
+  await mapLimited(ids, 5, (id) => db.send(new PutItemCommand({
+    TableName: MONITOR_TABLE,
+    Item: { pk: { S: "CONFIG" }, sk: { S: `${BENEFIT_WATCH_PREFIX}${id}` }, enabled: { S: enabled ? "yes" : "no" } },
+  })));
+  return readBenefitWatchlist(await queryPartition("CONFIG"));
 }
 
 async function saveWatchlist(values) {
@@ -345,8 +398,8 @@ function normalizeQuickLinks(values) {
   }).filter(Boolean);
 }
 
-async function loadQuickLinks() {
-  const config = (await queryPartition("CONFIG")).find((item) => item.sk === "QUICK_LINKS");
+function readQuickLinks(configItems) {
+  const config = configItems.find((item) => item.sk === "QUICK_LINKS");
   if (!config?.linksJson) return DEFAULT_APN_QUICK_LINKS;
   const links = normalizeQuickLinks(parseJson(config.linksJson, []));
   return links;
@@ -462,6 +515,7 @@ const BENEFIT_STATUS_NAMES = {
   CANCELLED: "已取消",
   COMPLETED: "已完成",
   FULFILLED: "已发放",
+  ACTIVE: "活跃",
 };
 
 function statusKey(value) { return String(value || "").trim().replace(/[\s-]+/g, "_").toUpperCase(); }
@@ -504,7 +558,7 @@ async function loadWebhookUrl() {
   return webhookUrlPromise;
 }
 
-async function notify(changes) {
+async function notify(changes, benefitWatchlist) {
   if (!changes.length) return;
   const webhookUrl = await loadWebhookUrl();
   const webhook = new URL(webhookUrl);
@@ -519,22 +573,23 @@ async function notify(changes) {
     const heading = item.resourceType === "opportunity" ? "商机阶段已更新" : "券申请进度已更新";
     const labels = item.resourceType === "opportunity"
       ? [`> 商机名称：${item.title}`, `> 商机 ID：${item.externalId}`]
-      : [`> 券申请：${item.title}`, `> 券申请 ID：${item.externalId}`, `> 关联商机：${String(item.projectId || "").replace(/^opportunity:/, "") || "暂无记录"}`];
+      : [`> 券申请：${item.title}`, `> 券申请 ID：${item.externalId}`, ...(item.fields.opportunityId ? [`> 关联商机：${item.fields.opportunityId}`] : [])];
     const result = resultText(item);
     return [`> **${heading}**`, ...labels, ...detail, ...(result ? [`> 当前结果：${result}`] : [])].join("\n");
   }).filter(Boolean);
   const checkedAt = new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
-  const content = [`**【WA 审批监控】发现 ${lines.length} 项状态更新**`, ...lines, `检查时间：${checkedAt}`].join("\n\n");
+  const title = changes.some(({ item }) => item.resourceType === "benefit_application" && benefitWatchlist.includes(item.externalId)) ? "APN 审批监控" : "WA 审批监控";
+  const content = [`**【${title}】发现 ${lines.length} 项状态更新**`, ...lines, `检查时间：${checkedAt}`].join("\n\n");
   const response = await fetch(webhook, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ msgtype: "markdown", markdown: { content } }) });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok || Number(payload?.errcode) !== 0) throw new Error(payload?.errmsg || `微信群通知失败 (${response.status})`);
 }
 
-async function refreshAccount(account, rules, watchlist) {
+async function refreshAccount(account, rules, watchlist, benefitWatchlist) {
   const observedAt = new Date().toISOString();
   const previousItems = await queryPartition(`ACCOUNT#${account.accountId}`);
   const previous = new Map(previousItems.filter((item) => item.sk.startsWith("RESOURCE#")).map((item) => [`${item.resourceType}#${item.externalId}`, item]));
-  const resources = await collectWatchedResources(account, watchlist);
+  const { resources, benefitReadErrors, hasLinkError } = await collectWatchedResources(account, watchlist, benefitWatchlist);
   const stableResources = [];
   const history = [];
   const alertChanges = [];
@@ -563,25 +618,31 @@ async function refreshAccount(account, rules, watchlist) {
       accountId: { S: account.accountId }, resourceType: { S: item.resourceType }, externalId: { S: item.externalId },
       title: { S: item.title }, businessType: { S: item.businessType }, projectId: { S: item.projectId }, changesJson: { S: safeJson(changes) }, observedAt: { S: observedAt },
     })),
-    { pk: { S: `ACCOUNT#${account.accountId}` }, sk: { S: "META" }, accountId: { S: account.accountId }, accountName: { S: account.name }, lastRunAt: { S: observedAt }, resourceCount: { N: String(stableResources.length) }, status: { S: "ok" } },
+    { pk: { S: `ACCOUNT#${account.accountId}` }, sk: { S: "META" }, accountId: { S: account.accountId }, accountName: { S: account.name }, lastRunAt: { S: observedAt }, resourceCount: { N: String(stableResources.length) }, status: { S: "ok" }, benefitReadErrorsJson: { S: JSON.stringify(benefitReadErrors) } },
   ]);
-  return { account, resourceCount: stableResources.length, changes: alertChanges };
+  return { account, resourceCount: stableResources.length, changes: alertChanges, hasLinkError };
 }
 
 export async function refreshApnMonitor() {
   const accounts = await findApnAccounts();
   if (!accounts.length) throw new Error("没有找到 APN 分组中的账号，请先把 APN 账号放入 APN 分组");
   const rules = await loadRules();
-  const watchlist = await loadWatchlist();
-  if (!watchlist.length) return { ok: true, accounts: accounts.length, resources: 0, changes: 0, errors: [] };
+  const config = await queryPartition("CONFIG");
+  const watchlist = readWatchlist(config);
+  const benefitWatchlist = readBenefitWatchlist(config);
+  if (!watchlist.length && !benefitWatchlist.length) return { ok: true, accounts: accounts.length, resources: 0, changes: 0, errors: [] };
   const results = [];
   const errors = [];
   for (const account of accounts) {
-    try { results.push(await refreshAccount(account, rules, watchlist)); }
+    try {
+      const result = await refreshAccount(account, rules, watchlist, benefitWatchlist);
+      results.push(result);
+      if (result.hasLinkError) errors.push({ accountId: account.accountId, name: account.name, error: "部分商机关联券申请读取失败" });
+    }
     catch (error) { errors.push({ accountId: account.accountId, name: account.name, error: error instanceof Error ? error.message : String(error) }); }
   }
   const changes = results.flatMap((result) => result.changes);
-  await notify(changes);
+  await notify(changes, benefitWatchlist);
   return { ok: errors.length === 0, accounts: results.length, resources: results.reduce((sum, result) => sum + result.resourceCount, 0), changes: changes.length, errors };
 }
 
@@ -591,23 +652,40 @@ function publicResource(item) {
 
 export async function getApnMonitorData() {
   const accounts = await findApnAccounts();
-  const watchlist = await loadWatchlist();
-  const links = await loadQuickLinks();
+  const config = await queryPartition("CONFIG");
+  const watchlist = readWatchlist(config);
+  const benefitWatchlist = readBenefitWatchlist(config);
+  const links = readQuickLinks(config);
   const watched = new Set(watchlist);
+  const watchedBenefits = new Set(benefitWatchlist);
+  const isWatched = (item) => watched.has(item.externalId) || watched.has(String(item.projectId || "").replace(/^opportunity:/, ""))
+    || (item.resourceType === "benefit_application" && watchedBenefits.has(item.externalId));
   const resources = [];
   const history = [];
   const accountStates = [];
+  const benefitReadErrors = {};
+  const availableBenefits = new Set();
   for (const account of accounts) {
     const items = await queryPartition(`ACCOUNT#${account.accountId}`);
-    resources.push(...items.filter((item) => item.sk.startsWith("RESOURCE#")).map(publicResource).filter((item) => watched.has(item.externalId) || watched.has(String(item.fields.opportunityId || "")) || watched.has(String(item.projectId || "").replace(/^opportunity:/, ""))));
-    history.push(...items.filter((item) => item.sk.startsWith("HISTORY#") && (watched.has(item.externalId) || watched.has(String(item.projectId || "").replace(/^opportunity:/, "")))).map((item) => ({ accountId: item.accountId, resourceType: item.resourceType, externalId: item.externalId, title: item.title, businessType: item.businessType, projectId: item.projectId, changes: parseJson(item.changesJson, []), observedAt: item.observedAt })));
+    const accountResources = items.filter((item) => item.sk.startsWith("RESOURCE#")).map(publicResource)
+      .filter((item) => isWatched(item) || watched.has(item.fields.opportunityId));
+    resources.push(...accountResources);
+    history.push(...items.filter((item) => item.sk.startsWith("HISTORY#") && isWatched(item)).map((item) => ({ accountId: item.accountId, resourceType: item.resourceType, externalId: item.externalId, title: item.title, businessType: item.businessType, projectId: item.projectId, changes: parseJson(item.changesJson, []), observedAt: item.observedAt })));
     const meta = items.find((item) => item.sk === "META");
+    const readErrors = parseJson(meta?.benefitReadErrorsJson);
+    for (const id of benefitWatchlist) {
+      if (readErrors[id]) benefitReadErrors[id] = readErrors[id];
+    }
+    for (const item of accountResources) {
+      if (item.resourceType === "benefit_application" && !readErrors[item.externalId]) availableBenefits.add(item.externalId);
+    }
     accountStates.push({ ...account, lastRunAt: meta?.lastRunAt || "", status: meta?.status || "not_scanned", resourceCount: Number(meta?.resourceCount || 0) });
   }
+  for (const id of availableBenefits) delete benefitReadErrors[id];
   history.sort((a, b) => String(b.observedAt).localeCompare(String(a.observedAt)));
   const visibleFields = new Set(["awsStage", "stage", "status"]);
   const visibleHistory = history.map((item) => ({ ...item, changes: item.changes.filter((change) => visibleFields.has(change.field) && display(change.before) !== display(change.after)) })).filter((item) => item.changes.length > 0);
-  return { accounts: accountStates, resources, history: visibleHistory.slice(0, 200), rules: await loadRules(), templates: APN_MONITOR_TEMPLATES, watchlist, links };
+  return { accounts: accountStates, resources, history: visibleHistory.slice(0, 200), rules: await loadRules(), templates: APN_MONITOR_TEMPLATES, watchlist, benefitWatchlist, benefitReadErrors, links };
 }
 
 export function isApnMonitorScheduledEvent(event) {
@@ -623,6 +701,8 @@ export async function runScheduledApnMonitor() { return refreshApnMonitor(); }
 export async function handleApnMonitorRequest({ method, body }) {
   if (method === "GET") return getApnMonitorData();
   if (method === "POST" && body?.action === "saveWatchlist") return { ok: true, watchlist: await saveWatchlist(body.watchlist) };
+  if (method === "POST" && body?.action === "addBenefitWatches") return { ok: true, benefitWatchlist: await saveBenefitWatches(body.ids, true) };
+  if (method === "POST" && body?.action === "removeBenefitWatch") return { ok: true, benefitWatchlist: await saveBenefitWatches([body.id], false) };
   if (method === "POST" && body?.action === "saveRules") return { ok: true, rules: await saveRules(body.rules) };
   if (method === "POST" && body?.action === "saveQuickLinks") return { ok: true, links: await saveQuickLinks(body.links) };
   if (method === "POST") return refreshApnMonitor();

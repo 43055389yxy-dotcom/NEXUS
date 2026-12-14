@@ -7,3 +7,8 @@
 .bottom{grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}.panel{border-radius:14px;padding:15px 17px}.panelTitle{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}.panelTitle h2{margin:3px 0 0;font-size:16px}.panelTitle small{color:#61758f;font-size:10px}.rules,.history{display:flex;flex-direction:column;gap:6px}.rules label,.history>div{display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:9px;background:#0a1726;font-size:11px}.rules label{justify-content:space-between}.rules label>span{display:flex;flex-direction:column;gap:2px}.rules small,.history small{color:#6f839d}.rules input{width:17px;height:17px;accent-color:#2fc5b7}.history>div{display:grid;grid-template-columns:80px minmax(110px,.6fr) 1fr}.history>div>span{color:#65809d;font-size:10px}.history p{color:#70839c;font-size:11px}
 @media(max-width:980px){.shell{padding:20px 18px 48px}.header{align-items:flex-start;flex-direction:column}.actions{width:100%;flex-wrap:wrap}.projects{grid-template-columns:1fr}}
 @media(max-width:560px){.header h1{font-size:24px}.categoryBar{align-items:flex-start;flex-direction:column}.categoryBar small{margin-left:0}.poStatusGrid{grid-template-columns:1fr}.poStatusGrid>div+div{border-top:1px solid #182b40;border-left:0}}
+.content + .content{margin-top:16px}
+.categoryBar h2{margin:0;color:#e7f1ff;font-size:13px}
+.categoryBar h2 b{margin-left:4px;color:#8fc0ff;font-size:11px}
+.benefitReadStatus{padding:8px 15px;border-top:1px solid #182b40;color:#b7c7dc;font-size:10px}
+.addDialog .inputError{color:#ff9aa5}
