@@ -388,3 +388,92 @@ button { color: inherit; }
   .permission-layout { grid-template-columns:1fr; }
   .permission-users { max-height:180px; overflow:auto; border-right:0; border-bottom:1px solid var(--line); }
 }
+
+/* CMA billing cards */
+.accounts-layout.cma-billing-layout {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 255px), 1fr));
+  align-items: stretch;
+  gap: 16px;
+}
+.account-tile.note-only.cma-billing-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  text-align: left;
+  min-height: 214px;
+  padding: 18px 19px 14px;
+}
+.account-tile.note-only.cma-billing-tile h2 {
+  padding: 0 112px 0 0;
+  font-size: 19px;
+  line-height: 28px;
+}
+.cma-billing-status {
+  display: inline-flex;
+  align-items: center;
+  position: absolute;
+  top: 20px;
+  right: 47px;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(148,163,184,.08);
+  color: #a3b3ca;
+  font-size: 10px;
+  font-weight: 750;
+  line-height: 17px;
+  white-space: nowrap;
+}
+.cma-billing-status i {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.cma-billing-status.active { color: #65ddba; background: rgba(49,205,152,.10); }
+.cma-billing-status.scheduled, .cma-billing-status.pending, .cma-billing-status.stale, .cma-billing-status.unavailable {
+  color: #f2bd76;
+  background: rgba(255,180,91,.09);
+}
+.cma-billing-details {
+  display: grid;
+  gap: 10px;
+  margin: 14px 0 0;
+  padding: 13px 0 0;
+  border-top: 1px solid var(--line);
+}
+.cma-billing-details > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.cma-billing-details dt {
+  flex: 0 0 auto;
+  color: #8e9db2;
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.cma-billing-details dd {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #dbe8fa;
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cma-billing-details dd.cma-parent { color: #96bdff; font-weight: 750; }
+.cma-billing-details .cma-duration {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.cma-duration dd strong { font-size: 19px; color: #e8f0ff; letter-spacing: -.02em; }
+.cma-duration dd span { margin-left: 5px; color: #8e9db2; font-size: 11px; }
+.cma-billing-tile .card-menu-button { opacity: 1; top: 17px; }

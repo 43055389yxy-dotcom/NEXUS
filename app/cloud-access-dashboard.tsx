@@ -9,12 +9,13 @@ import { ADMIN_ROLE_TRUST_FRAGMENT } from './admin-role-provision';
 import { SupportBillingPanel } from './support-billing-panel';
 import { supportBillingProvisionFragment } from './support-billing-provision';
 import { BillingAccessGuide } from './billing-access-guide';
+import { CmaBillingDetails, type BillingTransfer } from './cma-billing-details';
 import { BILLING_TRANSFER_PROVISION_FRAGMENT } from './billing-transfer-provision';
 
 type AccountType = 'pma' | 'cma' | 'apn' | '';
-type AccountRecord = { accountId: string; remark?: string; name?: string; region: string; groupId?: string; accountType?: AccountType; billingAccessConfirmedAt?: string; billingAccessReminderRequired?: boolean };
+type AccountRecord = { accountId: string; remark?: string; name?: string; region: string; groupId?: string; accountType?: AccountType; billingAccessConfirmedAt?: string; billingAccessReminderRequired?: boolean; billingTransfer?: BillingTransfer };
 type GroupRecord = { groupId: string; name: string };
-type ManagedAccount = CloudAccount & { groupId: string; accountType: AccountType; billingAccessConfirmedAt: string; billingAccessReminderRequired: boolean };
+type ManagedAccount = CloudAccount & { groupId: string; accountType: AccountType; billingAccessConfirmedAt: string; billingAccessReminderRequired: boolean; billingTransfer?: BillingTransfer };
 type NewAccount = { remark: string; accountId: string; region: string; groupId: string; accountType: AccountType };
 type PermissionUser = { userId: string; userName: string; role: string; groupIds: string[]; configured?: boolean };
 type ApnQuickLink = { id: string; name: string; url: string };
@@ -358,7 +359,7 @@ export function CloudAccessDashboard({ userName, userRole }: { userName: string;
       const payload = await response.json() as { account?: AccountRecord; error?: string };
       if (!response.ok || !payload.account) throw new Error(payload.error ?? '记录失败');
       const updated = toManagedAccount(payload.account);
-      setAccounts((current) => current.map((account) => account.id === updated.id ? updated : account));
+      setAccounts((current) => current.map((account) => account.id === updated.id ? { ...updated, billingTransfer: updated.billingTransfer ?? account.billingTransfer } : account));
       setBillingGuideAccount(null);
       setNotice('账单访问已记录');
     } catch (error) { setNotice(error instanceof Error ? error.message : '记录失败'); }
@@ -384,7 +385,7 @@ export function CloudAccessDashboard({ userName, userRole }: { userName: string;
       const payload = await response.json() as { account?: AccountRecord; error?: string };
       if (!response.ok || !payload.account) throw new Error(payload.error ?? '保存失败');
       const updated = toManagedAccount(payload.account);
-      setAccounts((current) => current.map((account) => account.id === updated.id ? updated : account));
+      setAccounts((current) => current.map((account) => account.id === updated.id ? { ...updated, billingTransfer: updated.billingTransfer ?? account.billingTransfer } : account));
       setEditing(null);
       setNotice('已保存');
     } catch (error) {
@@ -456,10 +457,11 @@ export function CloudAccessDashboard({ userName, userRole }: { userName: string;
           {!loading && loadError && <div className="inline-state error"><span>!</span><strong>{loadError}</strong><button onClick={() => void loadData()}>重试</button></div>}
           {!loading && !loadError && (<>
           {groupNameFor(selectedGroup) === 'PMA' && <div className="pma-account-filters"><div className="cma-primary"><button type="button" className={`cma-mode-button ${pmaAccountType === 'cma' ? 'active' : ''}`} aria-pressed={pmaAccountType === 'cma'} onClick={() => setPmaAccountType('cma')}>CMA 客户账号 <b>{cmaAccounts.length}</b></button>{pmaAccountType === 'cma' && cmaSections.length > 0 && <div className="cma-account-tabs" role="tablist" aria-label="CMA 账号分组">{cmaSections.map((section) => <button type="button" key={section} aria-pressed={activeCmaSection === section} className={activeCmaSection === section ? 'active' : ''} onClick={() => setCmaSection(section)}>{section}<b>{cmaAccounts.filter((account) => cmaSectionName(account.name) === section).length}</b></button>)}</div>}</div><button type="button" className={`pma-mode-button ${pmaAccountType === 'pma' ? 'active' : ''}`} aria-pressed={pmaAccountType === 'pma'} onClick={() => setPmaAccountType('pma')}>PMA 管理账号 <b>{pmaAccounts.length}</b></button></div>}
-          <div className="accounts-layout">
+          <div className={`accounts-layout${displayedAccounts.some(account => account.accountType === 'cma') ? ' cma-billing-layout' : ''}`}>
               {displayedAccounts.map((account, index) => (
-                <article className="account-tile clickable note-only" key={account.id} style={{ animationDelay: `${index * 55}ms` }} onClick={() => launchConsole(account)} onKeyDown={(event) => { if (event.key === 'Enter') launchConsole(account); }} onDragStart={(event) => { if (!isAdmin) return; event.dataTransfer.setData('text/account-id', account.id); event.dataTransfer.effectAllowed = 'move'; }} draggable={isAdmin} role="button" tabIndex={0} aria-label={`进入 ${account.name} AWS 控制台`} title={isAdmin ? '点击进入 AWS，拖动可调整分组' : '点击进入 AWS'}>
+                <article className={`account-tile clickable note-only${account.accountType === 'cma' ? ' cma-billing-tile' : ''}`} key={account.id} style={{ animationDelay: `${index * 55}ms` }} onClick={() => launchConsole(account)} onKeyDown={(event) => { if (event.key === 'Enter') launchConsole(account); }} onDragStart={(event) => { if (!isAdmin) return; event.dataTransfer.setData('text/account-id', account.id); event.dataTransfer.effectAllowed = 'move'; }} draggable={isAdmin} role="button" tabIndex={0} aria-label={`进入 ${account.name} AWS 控制台`} title={isAdmin ? '点击进入 AWS，拖动可调整分组' : '点击进入 AWS'}>
                   <h2>{account.name}</h2>
+                  {account.accountType === 'cma' && <CmaBillingDetails transfer={account.billingTransfer} pmaName={accounts.find(parent => parent.id === account.billingTransfer?.pmaId)?.name} />}
                   {isAdmin && <button className="card-menu-button" onClick={(event) => { event.stopPropagation(); setActiveMenu((current) => current === account.id ? '' : account.id); }} onMouseDown={(event) => event.stopPropagation()} aria-label="账号操作">•••</button>}
                   {isAdmin && activeMenu === account.id && <div className="card-menu" onClick={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}><button onClick={() => openEdit(account)}>编辑备注</button>{account.accountType !== 'apn' && <button onClick={() => { setActiveMenu(''); setBillingGuideAccount({ id: account.id, name: account.name }); }}>账单访问教程</button>}<button className="danger" onClick={() => { setActiveMenu(''); setDeleting(account); }}>删除记录</button></div>}
                 </article>
@@ -563,7 +565,7 @@ export function CloudAccessDashboard({ userName, userRole }: { userName: string;
   );
 }
 
-function toManagedAccount(account: AccountRecord): ManagedAccount { const remark = account.remark ?? account.name ?? account.accountId; const accountType: AccountType = account.accountType === 'pma' ? 'pma' : account.accountType === 'cma' ? 'cma' : account.accountType === 'apn' ? 'apn' : ''; return { id:account.accountId,name:remark,organization:remark,region:account.region,groupId:account.groupId ?? '',accountType,billingAccessConfirmedAt:account.billingAccessConfirmedAt ?? '',billingAccessReminderRequired:account.billingAccessReminderRequired === true,roleName:'TontianOperationsRole',access:'admin',environment:'production',favorite:false,lastUsed:'' }; }
+function toManagedAccount(account: AccountRecord): ManagedAccount { const remark = account.remark ?? account.name ?? account.accountId; const accountType: AccountType = account.accountType === 'pma' ? 'pma' : account.accountType === 'cma' ? 'cma' : account.accountType === 'apn' ? 'apn' : ''; return { id:account.accountId,name:remark,organization:remark,region:account.region,groupId:account.groupId ?? '',accountType,billingAccessConfirmedAt:account.billingAccessConfirmedAt ?? '',billingAccessReminderRequired:account.billingAccessReminderRequired === true,billingTransfer:account.billingTransfer,roleName:'TontianOperationsRole',access:'admin',environment:'production',favorite:false,lastUsed:'' }; }
 function formatAccountId(accountId:string){return accountId.replace(/(\d{4})(?=\d)/g,'$1 ')}
 function isTypingTarget(target:EventTarget|null){return target instanceof HTMLInputElement||target instanceof HTMLTextAreaElement||target instanceof HTMLSelectElement}
 function buildProvisionCommand(accountType: AccountType){if(accountType==='apn')return buildApnApiProvisionCommand();const organizationDetection=`

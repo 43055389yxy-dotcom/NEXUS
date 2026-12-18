@@ -8,6 +8,7 @@ import { handleSupportBillingRequest, isSupportBillingScheduledEvent, runSchedul
 import { handleApnMonitorRequest, isApnMonitorScheduledEvent, runScheduledApnMonitor } from "./apn-monitor.mjs";
 import { handleCreditMonitorRequest, isCreditMonitorScheduledEvent, runScheduledCreditMonitor } from "./credit-monitor.mjs";
 import { scanAllItems } from "./dynamodb-scan.mjs";
+import { attachBillingTransferSummaries } from "./billing-transfer-summary.mjs";
 
 const dynamodb = new DynamoDBClient({});
 const secrets = new SecretsManagerClient({});
@@ -146,7 +147,7 @@ async function listAccounts(identity) {
     ExpressionAttributeNames: { "#name": "name", "#region": "region" },
   });
   const access = await allowedGroupIds(identity);
-  return items.map((item) => ({
+  const accounts = items.map((item) => ({
     accountId: item.accountId.S,
     remark: item.remark?.S || item.name?.S || item.accountId.S,
     region: item.region.S,
@@ -159,6 +160,7 @@ async function listAccounts(identity) {
     updatedAt: item.updatedAt?.S,
   })).filter((account) => !access || access.has(account.groupId || UNGROUPED))
     .sort((a, b) => String(a.name || a.remark || a.accountId || "").localeCompare(String(b.name || b.remark || b.accountId || ""), "zh-CN"));
+  return attachBillingTransferSummaries(dynamodb, accounts);
 }
 
 async function saveAccount(body, identity) {
