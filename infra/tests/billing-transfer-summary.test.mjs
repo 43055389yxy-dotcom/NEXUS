@@ -36,3 +36,18 @@ test("future invitations and expired cached statuses cannot appear active", () =
   assert.equal(summarizeBillingTransfers([future], accountId, checkedAt, { now }).durationDays, null);
   assert.equal(summarizeBillingTransfers([record("2026-05-01T00:00:00Z", null)], accountId, "2026-12-14T00:00:00Z", { now }).status, "stale");
 });
+
+test("actual elapsed billing months respect calendar months and the strict seven-month boundary", () => {
+  const start = "2026-05-01T00:00:00Z";
+  const boundary = Date.parse("2026-12-01T00:00:00Z");
+  const exact = summarizeBillingTransfers([record(start, null)], accountId, new Date(boundary).toISOString(), { now: boundary });
+  assert.equal(exact.durationMonths, 7);
+  const over = summarizeBillingTransfers([record(start, null)], accountId, checkedAt, { now });
+  assert.ok(over.durationMonths > 7);
+  assert.equal(Number(over.durationMonths.toFixed(1)), 7.6);
+  const gap = summarizeBillingTransfers([
+    record("2026-01-01T00:00:00Z", "2026-01-31T23:59:59.999Z", "WITHDRAWN"),
+    record("2026-03-01T00:00:00Z", "2026-03-31T23:59:59.999Z", "WITHDRAWN"),
+  ], accountId, checkedAt, { now });
+  assert.equal(gap.durationMonths, 2);
+});

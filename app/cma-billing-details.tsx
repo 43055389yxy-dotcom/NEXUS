@@ -2,7 +2,7 @@ export type BillingTransfer = {
   pmaId?: string | null;
   firstStart?: string | null;
   currentStart?: string | null;
-  durationDays?: number | null;
+  durationMonths?: number | null;
   status: 'active' | 'scheduled' | 'pending' | 'ended' | 'none' | 'stale' | 'unknown' | 'unavailable';
   checkedAt?: string | null;
 };
@@ -22,6 +22,16 @@ function billingDate(value?: string | null) {
   return value?.slice(0, 10) || '—';
 }
 
+export function isLongBillingTransfer(transfer?: BillingTransfer) {
+  return transfer?.durationMonths != null && transfer.durationMonths > 7;
+}
+
+function formatBillingMonths(months: number) {
+  if (months > 7 && months < 7.05) return '7+';
+  if (months > 0 && months < 0.05) return '<0.1';
+  return months.toLocaleString('zh-CN', { maximumFractionDigits: 1 });
+}
+
 export function CmaBillingDetails({ transfer, pmaName }: { transfer?: BillingTransfer; pmaName?: string }) {
   const status = transfer?.status || 'unknown';
   const refreshed = transfer?.checkedAt
@@ -35,7 +45,7 @@ export function CmaBillingDetails({ transfer, pmaName }: { transfer?: BillingTra
       <div><dt>所属 PMA</dt><dd className="cma-parent" title={transfer?.pmaId || undefined}>{pmaName || transfer?.pmaId || '—'}</dd></div>
       <div><dt>首次代付日期</dt><dd>{billingDate(transfer?.firstStart)}</dd></div>
       <div><dt>当前代付生效</dt><dd>{billingDate(transfer?.currentStart)}</dd></div>
-      <div className="cma-duration" title="累计实际代付天数"><dt>已代付时长</dt><dd>{transfer?.durationDays == null ? '—' : <><strong>{transfer.durationDays.toLocaleString('zh-CN')}</strong><span>天</span></>}</dd></div>
+      <div className="cma-duration" title="按实际代付账期累计计算月份"><dt>已代付时长</dt><dd>{transfer?.durationMonths == null ? '—' : <><strong>{formatBillingMonths(transfer.durationMonths)}</strong><span>个月</span></>}</dd></div>
     </dl>
   </>;
 }

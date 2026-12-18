@@ -21,9 +21,20 @@ export function summarizeBillingTransfers(transfers, accountId, checkedAt, { sta
     timestamp(record.start), Math.min(now, record.end ? timestamp(record.end) + 1 : now),
   ]).sort((a, b) => a[0] - b[0]);
   let duration = 0;
+  let durationMonths = 0;
   let coveredUntil = -Infinity;
   for (const [start, end] of ranges) {
-    duration += Math.max(0, end - Math.max(start, coveredUntil));
+    const uncoveredStart = Math.max(start, coveredUntil);
+    duration += Math.max(0, end - uncoveredStart);
+    // Each elapsed portion is measured as a fraction of its UTC billing month.
+    for (let cursor = uncoveredStart; cursor < end;) {
+      const date = new Date(cursor);
+      const monthStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+      const nextMonth = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
+      const segmentEnd = Math.min(end, nextMonth);
+      durationMonths += (segmentEnd - cursor) / (nextMonth - monthStart);
+      cursor = segmentEnd;
+    }
     coveredUntil = Math.max(coveredUntil, end);
   }
   const status = stale || now - timestamp(checkedAt) > 2 * 86400000 ? "stale" : active ? "active" : upcoming ? "scheduled" : pending ? "pending" : started.length ? "ended" : "none";
@@ -32,6 +43,7 @@ export function summarizeBillingTransfers(transfers, accountId, checkedAt, { sta
     firstStart: started[0]?.start || null,
     currentStart: (active || upcoming || pending)?.start || null,
     durationDays: started.length ? Math.floor(duration / 86400000) : null,
+    durationMonths: started.length ? Number(durationMonths.toFixed(9)) : null,
     status,
     checkedAt,
   };

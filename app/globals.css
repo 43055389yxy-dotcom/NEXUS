@@ -477,3 +477,23 @@ button { color: inherit; }
 .cma-duration dd strong { font-size: 19px; color: #e8f0ff; letter-spacing: -.02em; }
 .cma-duration dd span { margin-left: 5px; color: #8e9db2; font-size: 11px; }
 .cma-billing-tile .card-menu-button { opacity: 1; top: 17px; }
+
+.account-tile.note-only.cma-billing-tile.cma-long-billing {
+  border-color: rgba(222,138,146,.38);
+  background: linear-gradient(145deg, #30212d, #201923);
+}
+.account-tile.note-only.cma-billing-tile.cma-long-billing::before {
+  background: linear-gradient(135deg, rgba(235,151,163,.36), transparent 50%);
+}
+.account-tile.note-only.cma-billing-tile.cma-long-billing:hover {
+  border-color: rgba(238,155,163,.62);
+  background: linear-gradient(145deg, #392833, #271f2a);
+  box-shadow: 0 24px 60px rgba(0,0,0,.3), 0 0 26px rgba(190,85,105,.09);
+}
+.cma-long-billing .cma-billing-details,
+.cma-long-billing .cma-billing-details .cma-duration { border-color: rgba(225,156,164,.16); }
+.cma-long-billing .cma-billing-details dt { color: #c4a4b0; }
+.cma-long-billing .cma-billing-details dd { color: #f3e2e8; }
+.cma-long-billing .cma-billing-details dd.cma-parent { color: #e8c0cc; }
+.cma-long-billing .cma-duration dd strong { color: #ffbec6; }
+.cma-long-billing .cma-duration dd span { color: #c4a4b0; }
